@@ -948,4 +948,40 @@ public class InteropTests
             SignalCrypto.DecryptAci(group2, ctA, outAci);
         });
     }
+
+    [Fact]
+    public void X25519_Agreement_IsSymmetricBetweenPeers()
+    {
+        Span<byte> alicePriv = stackalloc byte[SignalCrypto.X25519KeyLength];
+        Span<byte> alicePub = stackalloc byte[SignalCrypto.X25519KeyLength];
+        Span<byte> bobPriv = stackalloc byte[SignalCrypto.X25519KeyLength];
+        Span<byte> bobPub = stackalloc byte[SignalCrypto.X25519KeyLength];
+        SignalCrypto.GenerateX25519KeyPair(alicePriv, alicePub);
+        SignalCrypto.GenerateX25519KeyPair(bobPriv, bobPub);
+
+        Span<byte> aliceSecret = stackalloc byte[SignalCrypto.X25519KeyLength];
+        Span<byte> bobSecret = stackalloc byte[SignalCrypto.X25519KeyLength];
+        SignalCrypto.X25519CalculateAgreement(alicePriv, bobPub, aliceSecret);
+        SignalCrypto.X25519CalculateAgreement(bobPriv, alicePub, bobSecret);
+
+        Assert.True(aliceSecret.SequenceEqual(bobSecret));
+        Assert.False(aliceSecret.SequenceEqual(new byte[32]));
+    }
+
+    [Fact]
+    public void MlKem1024_EncapsulateDecapsulate_RecoversMatchingSharedSecret()
+    {
+        byte[] sk = new byte[SignalCrypto.MlKem1024SecretKeyLength];
+        byte[] pk = new byte[SignalCrypto.MlKem1024PublicKeyLength];
+        byte[] ct = new byte[SignalCrypto.MlKem1024CiphertextLength];
+        byte[] ssSender = new byte[SignalCrypto.MlKem1024SharedSecretLength];
+        byte[] ssReceiver = new byte[SignalCrypto.MlKem1024SharedSecretLength];
+
+        SignalCrypto.MlKem1024GenerateKeyPair(sk, pk);
+        SignalCrypto.MlKem1024Encapsulate(pk, ct, ssSender);
+        SignalCrypto.MlKem1024Decapsulate(sk, ct, ssReceiver);
+
+        Assert.Equal(ssSender, ssReceiver);
+        Assert.NotEqual(new byte[32], ssSender);
+    }
 }

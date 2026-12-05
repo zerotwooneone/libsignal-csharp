@@ -325,6 +325,47 @@ public static partial class SignalCrypto
             byte* outAciBytes,
             nuint outAciLen);
 
+        [LibraryImport(DllName, EntryPoint = "signal_crypto_x25519_generate_key_pair")]
+        [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+        internal static unsafe partial int signal_crypto_x25519_generate_key_pair(
+            byte* outPrivateKey,
+            byte* outPublicKey);
+
+        [LibraryImport(DllName, EntryPoint = "signal_crypto_x25519_calculate_agreement")]
+        [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+        internal static unsafe partial int signal_crypto_x25519_calculate_agreement(
+            byte* privateKeyBytes,
+            byte* publicKeyBytes,
+            byte* outSharedSecret);
+
+        [LibraryImport(DllName, EntryPoint = "signal_crypto_kyber1024_generate_key_pair")]
+        [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+        internal static unsafe partial int signal_crypto_kyber1024_generate_key_pair(
+            byte* outSecretKey,
+            nuint secretKeyLen,
+            byte* outPublicKey,
+            nuint publicKeyLen);
+
+        [LibraryImport(DllName, EntryPoint = "signal_crypto_kyber1024_encapsulate")]
+        [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+        internal static unsafe partial int signal_crypto_kyber1024_encapsulate(
+            byte* publicKeyBytes,
+            nuint publicKeyLen,
+            byte* outCiphertext,
+            nuint ciphertextLen,
+            byte* outSharedSecret,
+            nuint sharedSecretLen);
+
+        [LibraryImport(DllName, EntryPoint = "signal_crypto_kyber1024_decapsulate")]
+        [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+        internal static unsafe partial int signal_crypto_kyber1024_decapsulate(
+            byte* secretKeyBytes,
+            nuint secretKeyLen,
+            byte* ciphertextBytes,
+            nuint ciphertextLen,
+            byte* outSharedSecret,
+            nuint sharedSecretLen);
+
         [LibraryImport(DllName, EntryPoint = "signal_protocol_sender_key_record_new")]
         [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
         internal static partial int signal_protocol_sender_key_record_new(out nint outRecord);
@@ -2194,6 +2235,114 @@ public static partial class SignalCrypto
             {
                 int status = Native.signal_crypto_ed25519_verify(pPublicKey, pMessage, (nuint)message.Length, pSignature);
                 return status == StatusOk;
+            }
+        }
+    }
+
+    public const int X25519KeyLength = 32;
+    public const int MlKem1024SecretKeyLength = 3169;
+    public const int MlKem1024PublicKeyLength = 1569;
+    public const int MlKem1024CiphertextLength = 1569;
+    public const int MlKem1024SharedSecretLength = 32;
+
+    public static void GenerateX25519KeyPair(Span<byte> outPrivateKey32, Span<byte> outPublicKey32)
+    {
+        if (outPrivateKey32.Length != X25519KeyLength)
+            throw new ArgumentException($"Private key buffer must be exactly {X25519KeyLength} bytes.", nameof(outPrivateKey32));
+        if (outPublicKey32.Length != X25519KeyLength)
+            throw new ArgumentException($"Public key buffer must be exactly {X25519KeyLength} bytes.", nameof(outPublicKey32));
+
+        unsafe
+        {
+            fixed (byte* pPriv = outPrivateKey32)
+            fixed (byte* pPub = outPublicKey32)
+            {
+                int status = Native.signal_crypto_x25519_generate_key_pair(pPriv, pPub);
+                ThrowOnError(status);
+            }
+        }
+    }
+
+    public static void X25519CalculateAgreement(ReadOnlySpan<byte> privateKey32, ReadOnlySpan<byte> publicKey32, Span<byte> outSharedSecret32)
+    {
+        if (privateKey32.Length != X25519KeyLength)
+            throw new ArgumentException($"Private key must be exactly {X25519KeyLength} bytes.", nameof(privateKey32));
+        if (publicKey32.Length != X25519KeyLength)
+            throw new ArgumentException($"Public key must be exactly {X25519KeyLength} bytes.", nameof(publicKey32));
+        if (outSharedSecret32.Length != X25519KeyLength)
+            throw new ArgumentException($"Shared secret buffer must be exactly {X25519KeyLength} bytes.", nameof(outSharedSecret32));
+
+        unsafe
+        {
+            fixed (byte* pPriv = privateKey32)
+            fixed (byte* pPub = publicKey32)
+            fixed (byte* pOut = outSharedSecret32)
+            {
+                int status = Native.signal_crypto_x25519_calculate_agreement(pPriv, pPub, pOut);
+                ThrowOnError(status);
+            }
+        }
+    }
+
+    public static void MlKem1024GenerateKeyPair(Span<byte> outSecretKey3169, Span<byte> outPublicKey1569)
+    {
+        if (outSecretKey3169.Length != MlKem1024SecretKeyLength)
+            throw new ArgumentException($"Secret key buffer must be exactly {MlKem1024SecretKeyLength} bytes.", nameof(outSecretKey3169));
+        if (outPublicKey1569.Length != MlKem1024PublicKeyLength)
+            throw new ArgumentException($"Public key buffer must be exactly {MlKem1024PublicKeyLength} bytes.", nameof(outPublicKey1569));
+
+        unsafe
+        {
+            fixed (byte* pSk = outSecretKey3169)
+            fixed (byte* pPk = outPublicKey1569)
+            {
+                int status = Native.signal_crypto_kyber1024_generate_key_pair(
+                    pSk, (nuint)outSecretKey3169.Length, pPk, (nuint)outPublicKey1569.Length);
+                ThrowOnError(status);
+            }
+        }
+    }
+
+    public static void MlKem1024Encapsulate(ReadOnlySpan<byte> publicKey1569, Span<byte> outCiphertext1568, Span<byte> outSharedSecret32)
+    {
+        if (publicKey1569.Length != MlKem1024PublicKeyLength)
+            throw new ArgumentException($"Public key must be exactly {MlKem1024PublicKeyLength} bytes.", nameof(publicKey1569));
+        if (outCiphertext1568.Length != MlKem1024CiphertextLength)
+            throw new ArgumentException($"Ciphertext buffer must be exactly {MlKem1024CiphertextLength} bytes.", nameof(outCiphertext1568));
+        if (outSharedSecret32.Length != MlKem1024SharedSecretLength)
+            throw new ArgumentException($"Shared secret buffer must be exactly {MlKem1024SharedSecretLength} bytes.", nameof(outSharedSecret32));
+
+        unsafe
+        {
+            fixed (byte* pPk = publicKey1569)
+            fixed (byte* pCt = outCiphertext1568)
+            fixed (byte* pSs = outSharedSecret32)
+            {
+                int status = Native.signal_crypto_kyber1024_encapsulate(
+                    pPk, (nuint)publicKey1569.Length, pCt, (nuint)outCiphertext1568.Length, pSs, (nuint)outSharedSecret32.Length);
+                ThrowOnError(status);
+            }
+        }
+    }
+
+    public static void MlKem1024Decapsulate(ReadOnlySpan<byte> secretKey3169, ReadOnlySpan<byte> ciphertext1568, Span<byte> outSharedSecret32)
+    {
+        if (secretKey3169.Length != MlKem1024SecretKeyLength)
+            throw new ArgumentException($"Secret key must be exactly {MlKem1024SecretKeyLength} bytes.", nameof(secretKey3169));
+        if (ciphertext1568.Length != MlKem1024CiphertextLength)
+            throw new ArgumentException($"Ciphertext must be exactly {MlKem1024CiphertextLength} bytes.", nameof(ciphertext1568));
+        if (outSharedSecret32.Length != MlKem1024SharedSecretLength)
+            throw new ArgumentException($"Shared secret buffer must be exactly {MlKem1024SharedSecretLength} bytes.", nameof(outSharedSecret32));
+
+        unsafe
+        {
+            fixed (byte* pSk = secretKey3169)
+            fixed (byte* pCt = ciphertext1568)
+            fixed (byte* pSs = outSharedSecret32)
+            {
+                int status = Native.signal_crypto_kyber1024_decapsulate(
+                    pSk, (nuint)secretKey3169.Length, pCt, (nuint)ciphertext1568.Length, pSs, (nuint)outSharedSecret32.Length);
+                ThrowOnError(status);
             }
         }
     }

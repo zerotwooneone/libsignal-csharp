@@ -2369,6 +2369,234 @@ pub extern "C" fn signal_crypto_ed25519_verify(
     }
 }
 
+const X25519_KEY_LEN: usize = 32;
+const KYBER1024_SECRET_KEY_LEN: usize = 3169;
+const KYBER1024_PUBLIC_KEY_LEN: usize = 1569;
+const KYBER1024_CIPHERTEXT_LEN: usize = 1569;
+const KYBER1024_SHARED_SECRET_LEN: usize = 32;
+
+#[no_mangle]
+pub extern "C" fn signal_crypto_x25519_generate_key_pair(
+    out_private_key: *mut u8,
+    out_public_key: *mut u8,
+) -> i32 {
+    if out_private_key.is_null() || out_public_key.is_null() {
+        return STATUS_INVALID_ARGUMENT;
+    }
+
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let mut csprng = rng();
+        let key_pair = KeyPair::generate(&mut csprng);
+        let private_key_bytes = key_pair.private_key.serialize();
+        let public_key_bytes = key_pair.public_key.public_key_bytes();
+
+        if private_key_bytes.len() != X25519_KEY_LEN || public_key_bytes.len() != X25519_KEY_LEN {
+            return STATUS_PANIC;
+        }
+
+        unsafe {
+            std::ptr::copy_nonoverlapping(private_key_bytes.as_ptr(), out_private_key, X25519_KEY_LEN);
+            std::ptr::copy_nonoverlapping(public_key_bytes.as_ptr(), out_public_key, X25519_KEY_LEN);
+        }
+
+        STATUS_OK
+    }));
+
+    match result {
+        Ok(code) => code,
+        Err(_) => STATUS_PANIC,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn signal_crypto_x25519_calculate_agreement(
+    private_key_bytes: *const u8,
+    public_key_bytes: *const u8,
+    out_shared_secret: *mut u8,
+) -> i32 {
+    if private_key_bytes.is_null() || public_key_bytes.is_null() || out_shared_secret.is_null() {
+        return STATUS_INVALID_ARGUMENT;
+    }
+
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let priv_slice = unsafe { std::slice::from_raw_parts(private_key_bytes, X25519_KEY_LEN) };
+        let pub_slice = unsafe { std::slice::from_raw_parts(public_key_bytes, X25519_KEY_LEN) };
+
+        let private_key = match PrivateKey::deserialize(priv_slice) {
+            Ok(k) => k,
+            Err(_) => return STATUS_DESERIALIZATION_FAILURE,
+        };
+        let public_key = match PublicKey::from_djb_public_key_bytes(pub_slice) {
+            Ok(k) => k,
+            Err(_) => return STATUS_DESERIALIZATION_FAILURE,
+        };
+
+        let mut shared = match private_key.calculate_agreement(&public_key) {
+            Ok(s) => s,
+            Err(_) => return STATUS_VERIFICATION_FAILURE,
+        };
+
+        if shared.len() != X25519_KEY_LEN {
+            shared.zeroize();
+            return STATUS_PANIC;
+        }
+
+        unsafe {
+            std::ptr::copy_nonoverlapping(shared.as_ptr(), out_shared_secret, X25519_KEY_LEN);
+        }
+        shared.zeroize();
+        STATUS_OK
+    }));
+
+    match result {
+        Ok(code) => code,
+        Err(_) => STATUS_PANIC,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn signal_crypto_kyber1024_generate_key_pair(
+    out_secret_key: *mut u8,
+    secret_key_len: usize,
+    out_public_key: *mut u8,
+    public_key_len: usize,
+) -> i32 {
+    if out_secret_key.is_null()
+        || out_public_key.is_null()
+        || secret_key_len != KYBER1024_SECRET_KEY_LEN
+        || public_key_len != KYBER1024_PUBLIC_KEY_LEN
+    {
+        return STATUS_INVALID_ARGUMENT;
+    }
+
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let mut csprng = rng();
+        let kp = libsignal_protocol::kem::KeyPair::generate(
+            libsignal_protocol::kem::KeyType::Kyber1024,
+            &mut csprng,
+        );
+        let mut sk = kp.secret_key.serialize();
+        let pk = kp.public_key.serialize();
+
+        if sk.len() != KYBER1024_SECRET_KEY_LEN || pk.len() != KYBER1024_PUBLIC_KEY_LEN {
+            sk.zeroize();
+            return STATUS_PANIC;
+        }
+
+        unsafe {
+            std::ptr::copy_nonoverlapping(sk.as_ptr(), out_secret_key, KYBER1024_SECRET_KEY_LEN);
+            std::ptr::copy_nonoverlapping(pk.as_ptr(), out_public_key, KYBER1024_PUBLIC_KEY_LEN);
+        }
+        sk.zeroize();
+        STATUS_OK
+    }));
+
+    match result {
+        Ok(code) => code,
+        Err(_) => STATUS_PANIC,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn signal_crypto_kyber1024_encapsulate(
+    public_key_bytes: *const u8,
+    public_key_len: usize,
+    out_ciphertext: *mut u8,
+    ciphertext_len: usize,
+    out_shared_secret: *mut u8,
+    shared_secret_len: usize,
+) -> i32 {
+    if public_key_bytes.is_null()
+        || out_ciphertext.is_null()
+        || out_shared_secret.is_null()
+        || public_key_len != KYBER1024_PUBLIC_KEY_LEN
+        || ciphertext_len != KYBER1024_CIPHERTEXT_LEN
+        || shared_secret_len != KYBER1024_SHARED_SECRET_LEN
+    {
+        return STATUS_INVALID_ARGUMENT;
+    }
+
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let pk_slice = unsafe { std::slice::from_raw_parts(public_key_bytes, public_key_len) };
+        let pk = match libsignal_protocol::kem::PublicKey::deserialize(pk_slice) {
+            Ok(k) => k,
+            Err(_) => return STATUS_DESERIALIZATION_FAILURE,
+        };
+        let mut csprng = rng();
+        let (mut ss, ct) = match pk.encapsulate(&mut csprng) {
+            Ok(pair) => pair,
+            Err(_) => return STATUS_VERIFICATION_FAILURE,
+        };
+
+        if ct.len() != KYBER1024_CIPHERTEXT_LEN || ss.len() != KYBER1024_SHARED_SECRET_LEN {
+            ss.zeroize();
+            return STATUS_PANIC;
+        }
+
+        unsafe {
+            std::ptr::copy_nonoverlapping(ct.as_ptr(), out_ciphertext, KYBER1024_CIPHERTEXT_LEN);
+            std::ptr::copy_nonoverlapping(ss.as_ptr(), out_shared_secret, KYBER1024_SHARED_SECRET_LEN);
+        }
+        ss.zeroize();
+        STATUS_OK
+    }));
+
+    match result {
+        Ok(code) => code,
+        Err(_) => STATUS_PANIC,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn signal_crypto_kyber1024_decapsulate(
+    secret_key_bytes: *const u8,
+    secret_key_len: usize,
+    ciphertext_bytes: *const u8,
+    ciphertext_len: usize,
+    out_shared_secret: *mut u8,
+    shared_secret_len: usize,
+) -> i32 {
+    if secret_key_bytes.is_null()
+        || ciphertext_bytes.is_null()
+        || out_shared_secret.is_null()
+        || secret_key_len != KYBER1024_SECRET_KEY_LEN
+        || ciphertext_len != KYBER1024_CIPHERTEXT_LEN
+        || shared_secret_len != KYBER1024_SHARED_SECRET_LEN
+    {
+        return STATUS_INVALID_ARGUMENT;
+    }
+
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let sk_slice = unsafe { std::slice::from_raw_parts(secret_key_bytes, secret_key_len) };
+        let ct_slice = unsafe { std::slice::from_raw_parts(ciphertext_bytes, ciphertext_len) };
+        let sk = match libsignal_protocol::kem::SecretKey::deserialize(sk_slice) {
+            Ok(k) => k,
+            Err(_) => return STATUS_DESERIALIZATION_FAILURE,
+        };
+        let ct_boxed = ct_slice.to_vec().into_boxed_slice();
+        let mut ss = match sk.decapsulate(&ct_boxed) {
+            Ok(s) => s,
+            Err(_) => return STATUS_VERIFICATION_FAILURE,
+        };
+
+        if ss.len() != KYBER1024_SHARED_SECRET_LEN {
+            ss.zeroize();
+            return STATUS_PANIC;
+        }
+
+        unsafe {
+            std::ptr::copy_nonoverlapping(ss.as_ptr(), out_shared_secret, KYBER1024_SHARED_SECRET_LEN);
+        }
+        ss.zeroize();
+        STATUS_OK
+    }));
+
+    match result {
+        Ok(code) => code,
+        Err(_) => STATUS_PANIC,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
