@@ -5,7 +5,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use zeroize::Zeroize;
 use zkgroup::common::sho::Sho;
 use zkgroup::common::simple_types::Timestamp;
-use libsignal_core::{Aci, Pni};
+use libsignal_core::{Aci, Pni, ServiceId};
 use libsignal_core::curve::{KeyPair, PrivateKey, PublicKey};
 use rand::rng;
 
@@ -26,6 +26,7 @@ const STATUS_DESERIALIZATION_FAILURE: i32 = 4;
 
 const GROUP_MASTER_KEY_LEN: usize = 32;
 const UUID_LEN: usize = 16;
+const UUID_CIPHERTEXT_LEN: usize = 65;
 const ED25519_PRIVATE_KEY_LEN: usize = 32;
 const ED25519_PUBLIC_KEY_LEN: usize = 32;
 const ED25519_SIGNATURE_LEN: usize = 64;
@@ -469,6 +470,90 @@ pub extern "C" fn signal_zkgroup_server_secret_params_generate(
 #[no_mangle]
 pub extern "C" fn signal_zkgroup_server_secret_params_free(server_secret_params: *mut c_void) {
     free_boxed_value(server_secret_params.cast::<ServerSecretParams>());
+}
+
+#[no_mangle]
+pub extern "C" fn signal_zkgroup_server_secret_params_get_serialized_len(
+    server_secret_params: *const c_void,
+    out_len: *mut usize,
+) -> i32 {
+    if server_secret_params.is_null() {
+        return STATUS_INVALID_ARGUMENT;
+    }
+
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let sp = unsafe { &*server_secret_params.cast::<ServerSecretParams>() };
+        get_serialized_len(sp, out_len)
+    }));
+
+    match result {
+        Ok(code) => code,
+        Err(_) => STATUS_PANIC,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn signal_zkgroup_server_secret_params_serialize(
+    server_secret_params: *const c_void,
+    out_buffer: *mut u8,
+    buffer_len: usize,
+) -> i32 {
+    if server_secret_params.is_null() {
+        return STATUS_INVALID_ARGUMENT;
+    }
+
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let sp = unsafe { &*server_secret_params.cast::<ServerSecretParams>() };
+        write_serialized_to_buffer(sp, out_buffer, buffer_len)
+    }));
+
+    match result {
+        Ok(code) => code,
+        Err(_) => STATUS_PANIC,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn signal_zkgroup_server_secret_params_deserialize(
+    bytes: *const u8,
+    bytes_len: usize,
+    out_server_secret_params: *mut *mut c_void,
+) -> i32 {
+    if out_server_secret_params.is_null() {
+        return STATUS_INVALID_ARGUMENT;
+    }
+
+    unsafe {
+        *out_server_secret_params = std::ptr::null_mut();
+    }
+
+    if bytes.is_null() || bytes_len == 0 {
+        return STATUS_INVALID_ARGUMENT;
+    }
+
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let slice = unsafe { std::slice::from_raw_parts(bytes, bytes_len) };
+        let sp: ServerSecretParams = match zkgroup::deserialize(slice) {
+            Ok(v) => v,
+            Err(_) => return STATUS_DESERIALIZATION_FAILURE,
+        };
+
+        let boxed = Box::new(sp);
+        unsafe {
+            *out_server_secret_params = Box::into_raw(boxed).cast::<c_void>();
+        }
+        STATUS_OK
+    }));
+
+    match result {
+        Ok(code) => code,
+        Err(_) => {
+            unsafe {
+                *out_server_secret_params = std::ptr::null_mut();
+            }
+            STATUS_PANIC
+        }
+    }
 }
 
 #[no_mangle]
@@ -917,6 +1002,275 @@ pub extern "C" fn signal_zkgroup_auth_credential_with_pni_presentation_deseriali
         unsafe {
             *out_presentation = Box::into_raw(boxed).cast::<c_void>();
         }
+        STATUS_OK
+    }));
+
+    match result {
+        Ok(code) => code,
+        Err(_) => STATUS_PANIC,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn signal_zkgroup_auth_credential_with_pni_response_serialize_len(
+    response: *const c_void,
+    out_len: *mut usize,
+) -> i32 {
+    if response.is_null() || out_len.is_null() {
+        return STATUS_INVALID_ARGUMENT;
+    }
+
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let resp = unsafe { &*response.cast::<AuthCredentialWithPniZkcResponse>() };
+        get_serialized_len(resp, out_len)
+    }));
+
+    match result {
+        Ok(code) => code,
+        Err(_) => STATUS_PANIC,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn signal_zkgroup_auth_credential_with_pni_response_serialize(
+    response: *const c_void,
+    out_buffer: *mut u8,
+    buffer_len: usize,
+) -> i32 {
+    if response.is_null() {
+        return STATUS_INVALID_ARGUMENT;
+    }
+
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let resp = unsafe { &*response.cast::<AuthCredentialWithPniZkcResponse>() };
+        write_serialized_to_buffer(resp, out_buffer, buffer_len)
+    }));
+
+    match result {
+        Ok(code) => code,
+        Err(_) => STATUS_PANIC,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn signal_zkgroup_auth_credential_with_pni_response_deserialize(
+    bytes: *const u8,
+    bytes_len: usize,
+    out_response: *mut *mut c_void,
+) -> i32 {
+    if out_response.is_null() {
+        return STATUS_INVALID_ARGUMENT;
+    }
+
+    unsafe {
+        *out_response = std::ptr::null_mut();
+    }
+
+    if bytes.is_null() || bytes_len == 0 {
+        return STATUS_INVALID_ARGUMENT;
+    }
+
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let slice = unsafe { std::slice::from_raw_parts(bytes, bytes_len) };
+        let resp: AuthCredentialWithPniZkcResponse = match zkgroup::deserialize(slice) {
+            Ok(v) => v,
+            Err(_) => return STATUS_DESERIALIZATION_FAILURE,
+        };
+
+        let boxed = Box::new(resp);
+        unsafe {
+            *out_response = Box::into_raw(boxed).cast::<c_void>();
+        }
+        STATUS_OK
+    }));
+
+    match result {
+        Ok(code) => code,
+        Err(_) => {
+            unsafe {
+                *out_response = std::ptr::null_mut();
+            }
+            STATUS_PANIC
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn signal_zkgroup_auth_credential_with_pni_serialize_len(
+    credential: *const c_void,
+    out_len: *mut usize,
+) -> i32 {
+    if credential.is_null() || out_len.is_null() {
+        return STATUS_INVALID_ARGUMENT;
+    }
+
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let cred = unsafe { &*credential.cast::<AuthCredentialWithPniZkc>() };
+        get_serialized_len(cred, out_len)
+    }));
+
+    match result {
+        Ok(code) => code,
+        Err(_) => STATUS_PANIC,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn signal_zkgroup_auth_credential_with_pni_serialize(
+    credential: *const c_void,
+    out_buffer: *mut u8,
+    buffer_len: usize,
+) -> i32 {
+    if credential.is_null() {
+        return STATUS_INVALID_ARGUMENT;
+    }
+
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let cred = unsafe { &*credential.cast::<AuthCredentialWithPniZkc>() };
+        write_serialized_to_buffer(cred, out_buffer, buffer_len)
+    }));
+
+    match result {
+        Ok(code) => code,
+        Err(_) => STATUS_PANIC,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn signal_zkgroup_auth_credential_with_pni_deserialize(
+    bytes: *const u8,
+    bytes_len: usize,
+    out_credential: *mut *mut c_void,
+) -> i32 {
+    if out_credential.is_null() {
+        return STATUS_INVALID_ARGUMENT;
+    }
+
+    unsafe {
+        *out_credential = std::ptr::null_mut();
+    }
+
+    if bytes.is_null() || bytes_len == 0 {
+        return STATUS_INVALID_ARGUMENT;
+    }
+
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let slice = unsafe { std::slice::from_raw_parts(bytes, bytes_len) };
+        let cred: AuthCredentialWithPniZkc = match zkgroup::deserialize(slice) {
+            Ok(v) => v,
+            Err(_) => return STATUS_DESERIALIZATION_FAILURE,
+        };
+
+        let boxed = Box::new(cred);
+        unsafe {
+            *out_credential = Box::into_raw(boxed).cast::<c_void>();
+        }
+        STATUS_OK
+    }));
+
+    match result {
+        Ok(code) => code,
+        Err(_) => {
+            unsafe {
+                *out_credential = std::ptr::null_mut();
+            }
+            STATUS_PANIC
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn signal_zkgroup_auth_credential_with_pni_presentation_get_aci_ciphertext(
+    presentation: *const c_void,
+    out_buffer: *mut u8,
+    buffer_len: usize,
+) -> i32 {
+    if presentation.is_null() || out_buffer.is_null() || buffer_len != UUID_CIPHERTEXT_LEN {
+        return STATUS_INVALID_ARGUMENT;
+    }
+
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let pres = unsafe { &*presentation.cast::<AuthCredentialWithPniZkcPresentation>() };
+        let ct = pres.aci_ciphertext();
+        write_serialized_to_buffer(&ct, out_buffer, buffer_len)
+    }));
+
+    match result {
+        Ok(code) => code,
+        Err(_) => STATUS_PANIC,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn signal_zkgroup_group_secret_params_encrypt_aci(
+    secret_params: *const c_void,
+    aci_bytes: *const u8,
+    aci_len: usize,
+    out_buffer: *mut u8,
+    buffer_len: usize,
+) -> i32 {
+    if secret_params.is_null()
+        || aci_bytes.is_null()
+        || aci_len != UUID_LEN
+        || out_buffer.is_null()
+        || buffer_len != UUID_CIPHERTEXT_LEN
+    {
+        return STATUS_INVALID_ARGUMENT;
+    }
+
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let sp = unsafe { &*secret_params.cast::<GroupSecretParams>() };
+        let aci_arr = unsafe {
+            let slice = std::slice::from_raw_parts(aci_bytes, aci_len);
+            let Ok(arr) = <[u8; UUID_LEN]>::try_from(slice) else {
+                return STATUS_INVALID_ARGUMENT;
+            };
+            arr
+        };
+        let ct = sp.encrypt_service_id(ServiceId::Aci(Aci::from_uuid_bytes(aci_arr)));
+        write_serialized_to_buffer(&ct, out_buffer, buffer_len)
+    }));
+
+    match result {
+        Ok(code) => code,
+        Err(_) => STATUS_PANIC,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn signal_zkgroup_group_secret_params_decrypt_aci(
+    secret_params: *const c_void,
+    ciphertext_bytes: *const u8,
+    ciphertext_len: usize,
+    out_aci_bytes: *mut u8,
+    out_aci_len: usize,
+) -> i32 {
+    if secret_params.is_null()
+        || ciphertext_bytes.is_null()
+        || ciphertext_len != UUID_CIPHERTEXT_LEN
+        || out_aci_bytes.is_null()
+        || out_aci_len != UUID_LEN
+    {
+        return STATUS_INVALID_ARGUMENT;
+    }
+
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let sp = unsafe { &*secret_params.cast::<GroupSecretParams>() };
+        let slice = unsafe { std::slice::from_raw_parts(ciphertext_bytes, ciphertext_len) };
+        let ct: zkgroup::groups::UuidCiphertext = match zkgroup::deserialize(slice) {
+            Ok(v) => v,
+            Err(_) => return STATUS_DESERIALIZATION_FAILURE,
+        };
+        let service_id = match sp.decrypt_service_id(ct) {
+            Ok(id) => id,
+            Err(_) => return STATUS_VERIFICATION_FAILURE,
+        };
+        let aci_bytes = match service_id {
+            ServiceId::Aci(_) => service_id.raw_uuid().into_bytes(),
+            _ => return STATUS_VERIFICATION_FAILURE,
+        };
+        let dst = unsafe { std::slice::from_raw_parts_mut(out_aci_bytes, out_aci_len) };
+        dst.copy_from_slice(&aci_bytes);
         STATUS_OK
     }));
 

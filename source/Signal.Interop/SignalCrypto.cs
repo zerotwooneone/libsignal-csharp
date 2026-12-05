@@ -240,6 +240,91 @@ public static partial class SignalCrypto
             nuint bytesLen,
             out nint outPresentation);
 
+        [LibraryImport(DllName, EntryPoint = "signal_zkgroup_server_secret_params_get_serialized_len")]
+        [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+        internal static partial int signal_zkgroup_server_secret_params_get_serialized_len(
+            nint serverSecretParams,
+            out nuint outLen);
+
+        [LibraryImport(DllName, EntryPoint = "signal_zkgroup_server_secret_params_serialize")]
+        [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+        internal static unsafe partial int signal_zkgroup_server_secret_params_serialize(
+            nint serverSecretParams,
+            byte* outBuffer,
+            nuint bufferLen);
+
+        [LibraryImport(DllName, EntryPoint = "signal_zkgroup_server_secret_params_deserialize")]
+        [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+        internal static unsafe partial int signal_zkgroup_server_secret_params_deserialize(
+            byte* bytes,
+            nuint bytesLen,
+            out nint outServerSecretParams);
+
+        [LibraryImport(DllName, EntryPoint = "signal_zkgroup_auth_credential_with_pni_response_serialize_len")]
+        [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+        internal static partial int signal_zkgroup_auth_credential_with_pni_response_serialize_len(
+            nint response,
+            out nuint outLen);
+
+        [LibraryImport(DllName, EntryPoint = "signal_zkgroup_auth_credential_with_pni_response_serialize")]
+        [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+        internal static unsafe partial int signal_zkgroup_auth_credential_with_pni_response_serialize(
+            nint response,
+            byte* outBuffer,
+            nuint bufferLen);
+
+        [LibraryImport(DllName, EntryPoint = "signal_zkgroup_auth_credential_with_pni_response_deserialize")]
+        [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+        internal static unsafe partial int signal_zkgroup_auth_credential_with_pni_response_deserialize(
+            byte* bytes,
+            nuint bytesLen,
+            out nint outResponse);
+
+        [LibraryImport(DllName, EntryPoint = "signal_zkgroup_auth_credential_with_pni_serialize_len")]
+        [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+        internal static partial int signal_zkgroup_auth_credential_with_pni_serialize_len(
+            nint credential,
+            out nuint outLen);
+
+        [LibraryImport(DllName, EntryPoint = "signal_zkgroup_auth_credential_with_pni_serialize")]
+        [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+        internal static unsafe partial int signal_zkgroup_auth_credential_with_pni_serialize(
+            nint credential,
+            byte* outBuffer,
+            nuint bufferLen);
+
+        [LibraryImport(DllName, EntryPoint = "signal_zkgroup_auth_credential_with_pni_deserialize")]
+        [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+        internal static unsafe partial int signal_zkgroup_auth_credential_with_pni_deserialize(
+            byte* bytes,
+            nuint bytesLen,
+            out nint outCredential);
+
+        [LibraryImport(DllName, EntryPoint = "signal_zkgroup_auth_credential_with_pni_presentation_get_aci_ciphertext")]
+        [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+        internal static unsafe partial int signal_zkgroup_auth_credential_with_pni_presentation_get_aci_ciphertext(
+            nint presentation,
+            byte* outBuffer,
+            nuint bufferLen);
+
+        [LibraryImport(DllName, EntryPoint = "signal_zkgroup_group_secret_params_encrypt_aci")]
+        [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+        internal static unsafe partial int signal_zkgroup_group_secret_params_encrypt_aci(
+            nint secretParams,
+            byte* aciBytes,
+            nuint aciLen,
+            byte* outBuffer,
+            nuint bufferLen);
+
+        [LibraryImport(DllName, EntryPoint = "signal_zkgroup_group_secret_params_decrypt_aci")]
+        [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+        internal static unsafe partial int signal_zkgroup_group_secret_params_decrypt_aci(
+            nint secretParams,
+            byte* ciphertextBytes,
+            nuint ciphertextLen,
+            byte* outAciBytes,
+            nuint outAciLen);
+
         [LibraryImport(DllName, EntryPoint = "signal_protocol_sender_key_record_new")]
         [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
         internal static partial int signal_protocol_sender_key_record_new(out nint outRecord);
@@ -882,6 +967,304 @@ public static partial class SignalCrypto
                     out nint presentation);
                 ThrowOnError(status);
                 return new AuthCredentialWithPniPresentationSafeHandle(presentation);
+            }
+        }
+    }
+
+    public const int UuidCiphertextLength = 65;
+
+    public static byte[] SerializeServerSecretParams(ServerSecretParamsSafeHandle secretParams)
+    {
+        ArgumentNullException.ThrowIfNull(secretParams);
+        if (secretParams.IsInvalid)
+        {
+            throw new ArgumentException("Handle is invalid.", nameof(secretParams));
+        }
+
+        bool addedRef = false;
+        try
+        {
+            secretParams.DangerousAddRef(ref addedRef);
+            nint handle = secretParams.DangerousGetHandle();
+
+            int status = Native.signal_zkgroup_server_secret_params_get_serialized_len(handle, out nuint len);
+            ThrowOnError(status);
+
+            byte[] buffer = new byte[len];
+            unsafe
+            {
+                fixed (byte* pBuffer = buffer)
+                {
+                    status = Native.signal_zkgroup_server_secret_params_serialize(handle, pBuffer, len);
+                    ThrowOnError(status);
+                }
+            }
+
+            return buffer;
+        }
+        finally
+        {
+            if (addedRef)
+            {
+                secretParams.DangerousRelease();
+            }
+        }
+    }
+
+    public static ServerSecretParamsSafeHandle DeserializeServerSecretParams(ReadOnlySpan<byte> bytes)
+    {
+        if (bytes.Length == 0)
+        {
+            throw new ArgumentException("Bytes cannot be empty.", nameof(bytes));
+        }
+
+        unsafe
+        {
+            fixed (byte* pBytes = bytes)
+            {
+                int status = Native.signal_zkgroup_server_secret_params_deserialize(
+                    pBytes,
+                    (nuint)bytes.Length,
+                    out nint secretParams);
+                ThrowOnError(status);
+                return new ServerSecretParamsSafeHandle(secretParams);
+            }
+        }
+    }
+
+    public static byte[] SerializeAuthCredentialWithPniResponse(AuthCredentialWithPniResponseSafeHandle response)
+    {
+        ArgumentNullException.ThrowIfNull(response);
+        if (response.IsInvalid)
+        {
+            throw new ArgumentException("Handle is invalid.", nameof(response));
+        }
+
+        bool addedRef = false;
+        try
+        {
+            response.DangerousAddRef(ref addedRef);
+            nint handle = response.DangerousGetHandle();
+
+            int status = Native.signal_zkgroup_auth_credential_with_pni_response_serialize_len(handle, out nuint len);
+            ThrowOnError(status);
+
+            byte[] buffer = new byte[len];
+            unsafe
+            {
+                fixed (byte* pBuffer = buffer)
+                {
+                    status = Native.signal_zkgroup_auth_credential_with_pni_response_serialize(handle, pBuffer, len);
+                    ThrowOnError(status);
+                }
+            }
+
+            return buffer;
+        }
+        finally
+        {
+            if (addedRef)
+            {
+                response.DangerousRelease();
+            }
+        }
+    }
+
+    public static AuthCredentialWithPniResponseSafeHandle DeserializeAuthCredentialWithPniResponse(ReadOnlySpan<byte> bytes)
+    {
+        if (bytes.Length == 0)
+        {
+            throw new ArgumentException("Bytes cannot be empty.", nameof(bytes));
+        }
+
+        unsafe
+        {
+            fixed (byte* pBytes = bytes)
+            {
+                int status = Native.signal_zkgroup_auth_credential_with_pni_response_deserialize(
+                    pBytes,
+                    (nuint)bytes.Length,
+                    out nint response);
+                ThrowOnError(status);
+                return new AuthCredentialWithPniResponseSafeHandle(response);
+            }
+        }
+    }
+
+    public static byte[] SerializeAuthCredentialWithPni(AuthCredentialWithPniSafeHandle credential)
+    {
+        ArgumentNullException.ThrowIfNull(credential);
+        if (credential.IsInvalid)
+        {
+            throw new ArgumentException("Handle is invalid.", nameof(credential));
+        }
+
+        bool addedRef = false;
+        try
+        {
+            credential.DangerousAddRef(ref addedRef);
+            nint handle = credential.DangerousGetHandle();
+
+            int status = Native.signal_zkgroup_auth_credential_with_pni_serialize_len(handle, out nuint len);
+            ThrowOnError(status);
+
+            byte[] buffer = new byte[len];
+            unsafe
+            {
+                fixed (byte* pBuffer = buffer)
+                {
+                    status = Native.signal_zkgroup_auth_credential_with_pni_serialize(handle, pBuffer, len);
+                    ThrowOnError(status);
+                }
+            }
+
+            return buffer;
+        }
+        finally
+        {
+            if (addedRef)
+            {
+                credential.DangerousRelease();
+            }
+        }
+    }
+
+    public static AuthCredentialWithPniSafeHandle DeserializeAuthCredentialWithPni(ReadOnlySpan<byte> bytes)
+    {
+        if (bytes.Length == 0)
+        {
+            throw new ArgumentException("Bytes cannot be empty.", nameof(bytes));
+        }
+
+        unsafe
+        {
+            fixed (byte* pBytes = bytes)
+            {
+                int status = Native.signal_zkgroup_auth_credential_with_pni_deserialize(
+                    pBytes,
+                    (nuint)bytes.Length,
+                    out nint credential);
+                ThrowOnError(status);
+                return new AuthCredentialWithPniSafeHandle(credential);
+            }
+        }
+    }
+
+    public static byte[] GetAciCiphertext(AuthCredentialWithPniPresentationSafeHandle presentation)
+    {
+        ArgumentNullException.ThrowIfNull(presentation);
+        if (presentation.IsInvalid)
+        {
+            throw new ArgumentException("Handle is invalid.", nameof(presentation));
+        }
+
+        bool addedRef = false;
+        try
+        {
+            presentation.DangerousAddRef(ref addedRef);
+            nint handle = presentation.DangerousGetHandle();
+
+            byte[] buffer = new byte[UuidCiphertextLength];
+            unsafe
+            {
+                fixed (byte* pBuffer = buffer)
+                {
+                    int status = Native.signal_zkgroup_auth_credential_with_pni_presentation_get_aci_ciphertext(
+                        handle, pBuffer, (nuint)buffer.Length);
+                    ThrowOnError(status);
+                }
+            }
+
+            return buffer;
+        }
+        finally
+        {
+            if (addedRef)
+            {
+                presentation.DangerousRelease();
+            }
+        }
+    }
+
+    public static byte[] EncryptAci(GroupSecretParamsSafeHandle secretParams, ReadOnlySpan<byte> aciBytes16)
+    {
+        ArgumentNullException.ThrowIfNull(secretParams);
+        if (secretParams.IsInvalid)
+        {
+            throw new ArgumentException("Handle is invalid.", nameof(secretParams));
+        }
+        if (aciBytes16.Length != 16)
+        {
+            throw new ArgumentException("ACI must be exactly 16 bytes.", nameof(aciBytes16));
+        }
+
+        bool addedRef = false;
+        try
+        {
+            secretParams.DangerousAddRef(ref addedRef);
+            nint handle = secretParams.DangerousGetHandle();
+
+            byte[] buffer = new byte[UuidCiphertextLength];
+            unsafe
+            {
+                fixed (byte* pAci = aciBytes16)
+                fixed (byte* pBuffer = buffer)
+                {
+                    int status = Native.signal_zkgroup_group_secret_params_encrypt_aci(
+                        handle, pAci, (nuint)aciBytes16.Length, pBuffer, (nuint)buffer.Length);
+                    ThrowOnError(status);
+                }
+            }
+
+            return buffer;
+        }
+        finally
+        {
+            if (addedRef)
+            {
+                secretParams.DangerousRelease();
+            }
+        }
+    }
+
+    public static void DecryptAci(GroupSecretParamsSafeHandle secretParams, ReadOnlySpan<byte> aciCiphertext65, Span<byte> outAciBytes16)
+    {
+        ArgumentNullException.ThrowIfNull(secretParams);
+        if (secretParams.IsInvalid)
+        {
+            throw new ArgumentException("Handle is invalid.", nameof(secretParams));
+        }
+        if (aciCiphertext65.Length != UuidCiphertextLength)
+        {
+            throw new ArgumentException($"ACI ciphertext must be exactly {UuidCiphertextLength} bytes.", nameof(aciCiphertext65));
+        }
+        if (outAciBytes16.Length != 16)
+        {
+            throw new ArgumentException("Output ACI buffer must be exactly 16 bytes.", nameof(outAciBytes16));
+        }
+
+        bool addedRef = false;
+        try
+        {
+            secretParams.DangerousAddRef(ref addedRef);
+            nint handle = secretParams.DangerousGetHandle();
+
+            unsafe
+            {
+                fixed (byte* pCipher = aciCiphertext65)
+                fixed (byte* pOut = outAciBytes16)
+                {
+                    int status = Native.signal_zkgroup_group_secret_params_decrypt_aci(
+                        handle, pCipher, (nuint)aciCiphertext65.Length, pOut, (nuint)outAciBytes16.Length);
+                    ThrowOnError(status);
+                }
+            }
+        }
+        finally
+        {
+            if (addedRef)
+            {
+                secretParams.DangerousRelease();
             }
         }
     }

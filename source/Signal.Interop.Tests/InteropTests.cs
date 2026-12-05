@@ -855,4 +855,97 @@ public class InteropTests
         // Black Box check: the output must perfectly match the input.
         Assert.Equal(originalPlaintext, recoveredPlaintext);
     }
+
+    [Fact]
+    public void AuthCredentialWithPni_SerializedRoundTrip_AndAciCiphertext_MatchesEncryptDecryptAci()
+    {
+        byte[] serverRand = new byte[32];
+        byte[] groupRand = new byte[32];
+        byte[] issueRand = new byte[32];
+        byte[] presentRand = new byte[32];
+        byte[] aci = new byte[16];
+        byte[] pni = new byte[16];
+        System.Security.Cryptography.RandomNumberGenerator.Fill(serverRand);
+        System.Security.Cryptography.RandomNumberGenerator.Fill(groupRand);
+        System.Security.Cryptography.RandomNumberGenerator.Fill(issueRand);
+        System.Security.Cryptography.RandomNumberGenerator.Fill(presentRand);
+        System.Security.Cryptography.RandomNumberGenerator.Fill(aci);
+        System.Security.Cryptography.RandomNumberGenerator.Fill(pni);
+
+        // Redemption time aligned to UTC midnight (Signal ZKGroup requirement)
+        ulong redemptionTime = (ulong)(DateTimeOffset.UtcNow.ToUnixTimeSeconds() / 86400) * 86400;
+
+        // 1. Server generates and persists ServerSecretParams
+        using var origServerSecret = SignalCrypto.GenerateServerSecretParams(serverRand);
+        byte[] serverSecretBytes = SignalCrypto.SerializeServerSecretParams(origServerSecret);
+        using var serverSecret = SignalCrypto.DeserializeServerSecretParams(serverSecretBytes);
+        using var serverPub = SignalCrypto.GetServerPublicParams(serverSecret);
+
+        // 2. Group secret/public params
+        using var groupSecret = SignalCrypto.GenerateGroupSecretParams(groupRand);
+        using var groupPub = SignalCrypto.GetGroupPublicParams(groupSecret);
+
+        // 3. Server issues credential and serializes response over the wire
+        using var origResp = SignalCrypto.IssueAuthCredentialWithPni(aci, pni, redemptionTime, serverSecret, issueRand);
+        byte[] respBytes = SignalCrypto.SerializeAuthCredentialWithPniResponse(origResp);
+        using var wireResp = SignalCrypto.DeserializeAuthCredentialWithPniResponse(respBytes);
+
+        // 4. Client receives credential, persists it, reloads it, and creates presentation
+        using var origCred = SignalCrypto.ReceiveAuthCredentialWithPni(wireResp, aci, pni, redemptionTime, serverPub);
+        byte[] credBytes = SignalCrypto.SerializeAuthCredentialWithPni(origCred);
+        using var persistedCred = SignalCrypto.DeserializeAuthCredentialWithPni(credBytes);
+
+        using var origPres = SignalCrypto.PresentAuthCredentialWithPni(persistedCred, serverPub, groupSecret, presentRand);
+        byte[] presBytes = SignalCrypto.SerializeAuthCredentialWithPniPresentation(origPres);
+        using var wirePres = SignalCrypto.DeserializeAuthCredentialWithPniPresentation(presBytes);
+
+        // 5. Server verifies presentation and extracts ACI ciphertext
+        SignalCrypto.VerifyAuthCredentialWithPniPresentation(wirePres, serverSecret, groupPub, redemptionTime);
+        byte[] presAciCiphertext = SignalCrypto.GetAciCiphertext(wirePres);
+
+        // 6. Client EncryptAci matches presentation's UuidCiphertext and DecryptAci recovers ACI
+        byte[] encryptedAci = SignalCrypto.EncryptAci(groupSecret, aci);
+        Assert.Equal(SignalCrypto.UuidCiphertextLength, presAciCiphertext.Length);
+        Assert.Equal(encryptedAci, presAciCiphertext);
+
+        Span<byte> decryptedAci = stackalloc byte[16];
+        SignalCrypto.DecryptAci(groupSecret, presAciCiphertext, decryptedAci);
+        Assert.True(decryptedAci.SequenceEqual(aci));
+    }
+
+    [Fact]
+    public void Deserialization_WithCorruptedBytes_ThrowsCryptographicException()
+    {
+        byte[] garbage = [0x01, 0x02, 0x03, 0x04, 0x05];
+        Assert.Throws<System.Security.Cryptography.CryptographicException>(() => SignalCrypto.DeserializeServerSecretParams(garbage));
+        Assert.Throws<System.Security.Cryptography.CryptographicException>(() => SignalCrypto.DeserializeAuthCredentialWithPniResponse(garbage));
+        Assert.Throws<System.Security.Cryptography.CryptographicException>(() => SignalCrypto.DeserializeAuthCredentialWithPni(garbage));
+    }
+
+    [Fact]
+    public void EncryptDecryptAci_DifferentGroupOrDifferentAci_DoesNotCollide()
+    {
+        byte[] rand1 = new byte[32];
+        byte[] rand2 = new byte[32];
+        byte[] aciA = new byte[16];
+        byte[] aciB = new byte[16];
+        System.Security.Cryptography.RandomNumberGenerator.Fill(rand1);
+        System.Security.Cryptography.RandomNumberGenerator.Fill(rand2);
+        System.Security.Cryptography.RandomNumberGenerator.Fill(aciA);
+        System.Security.Cryptography.RandomNumberGenerator.Fill(aciB);
+
+        using var group1 = SignalCrypto.GenerateGroupSecretParams(rand1);
+        using var group2 = SignalCrypto.GenerateGroupSecretParams(rand2);
+
+        byte[] ctA = SignalCrypto.EncryptAci(group1, aciA);
+        byte[] ctB = SignalCrypto.EncryptAci(group1, aciB);
+        Assert.NotEqual(ctA, ctB);
+
+        // Decrypting group1's ciphertext under group2 must not recover aciA (throws or fails verification)
+        Assert.Throws<System.Security.Cryptography.CryptographicException>(() =>
+        {
+            Span<byte> outAci = stackalloc byte[16];
+            SignalCrypto.DecryptAci(group2, ctA, outAci);
+        });
+    }
 }
