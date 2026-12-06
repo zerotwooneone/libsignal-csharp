@@ -366,6 +366,88 @@ public static partial class SignalCrypto
             byte* outSharedSecret,
             nuint sharedSecretLen);
 
+        [LibraryImport(DllName, EntryPoint = "signal_zkgroup_free_bytes")]
+        [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+        internal static unsafe partial void signal_zkgroup_free_bytes(byte* ptr, nuint len);
+
+        [LibraryImport(DllName, EntryPoint = "signal_zkgroup_group_send_endorsement_default_expiration")]
+        [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+        internal static partial int signal_zkgroup_group_send_endorsement_default_expiration(
+            ulong currentTimeEpochSeconds,
+            out ulong outExpirationEpochSeconds);
+
+        [LibraryImport(DllName, EntryPoint = "signal_zkgroup_group_send_endorsements_issue")]
+        [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+        internal static unsafe partial int signal_zkgroup_group_send_endorsements_issue(
+            nint serverSecretParams,
+            byte* memberUuidCiphertextsConcat,
+            nuint memberCount,
+            ulong expirationEpochSeconds,
+            byte* randomness32,
+            nuint randomnessLen,
+            out byte* outResponseBytes,
+            out nuint outResponseLen);
+
+        [LibraryImport(DllName, EntryPoint = "signal_zkgroup_group_send_endorsements_response_get_expiration")]
+        [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+        internal static unsafe partial int signal_zkgroup_group_send_endorsements_response_get_expiration(
+            byte* responseBytes,
+            nuint responseLen,
+            out ulong outExpirationEpochSeconds);
+
+        [LibraryImport(DllName, EntryPoint = "signal_zkgroup_group_send_endorsements_receive")]
+        [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+        internal static unsafe partial int signal_zkgroup_group_send_endorsements_receive(
+            byte* responseBytes,
+            nuint responseLen,
+            byte* memberAcisConcat16,
+            nuint memberCount,
+            ulong nowEpochSeconds,
+            nint groupSecretParams,
+            nint serverPublicParams,
+            out byte* outEndorsementsConcat,
+            out nuint outTotalLen,
+            out nuint outEndorsementLen);
+
+        [LibraryImport(DllName, EntryPoint = "signal_zkgroup_group_send_endorsement_combine")]
+        [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+        internal static unsafe partial int signal_zkgroup_group_send_endorsement_combine(
+            byte* endorsementsConcat,
+            nuint endorsementLen,
+            nuint count,
+            out byte* outCombinedBytes,
+            out nuint outCombinedLen);
+
+        [LibraryImport(DllName, EntryPoint = "signal_zkgroup_group_send_endorsement_remove")]
+        [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+        internal static unsafe partial int signal_zkgroup_group_send_endorsement_remove(
+            byte* combinedBytes,
+            nuint combinedLen,
+            byte* toRemoveBytes,
+            nuint toRemoveLen,
+            out byte* outResultBytes,
+            out nuint outResultLen);
+
+        [LibraryImport(DllName, EntryPoint = "signal_zkgroup_group_send_endorsement_to_full_token")]
+        [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+        internal static unsafe partial int signal_zkgroup_group_send_endorsement_to_full_token(
+            byte* endorsementBytes,
+            nuint endorsementLen,
+            nint groupSecretParams,
+            ulong expirationEpochSeconds,
+            out byte* outTokenBytes,
+            out nuint outTokenLen);
+
+        [LibraryImport(DllName, EntryPoint = "signal_zkgroup_group_send_full_token_verify")]
+        [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+        internal static unsafe partial int signal_zkgroup_group_send_full_token_verify(
+            byte* fullTokenBytes,
+            nuint fullTokenLen,
+            byte* recipientAcisConcat16,
+            nuint recipientCount,
+            ulong nowEpochSeconds,
+            nint serverSecretParams);
+
         [LibraryImport(DllName, EntryPoint = "signal_protocol_sender_key_record_new")]
         [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
         internal static partial int signal_protocol_sender_key_record_new(out nint outRecord);
@@ -2344,6 +2426,322 @@ public static partial class SignalCrypto
                     pSk, (nuint)secretKey3169.Length, pCt, (nuint)ciphertext1568.Length, pSs, (nuint)outSharedSecret32.Length);
                 ThrowOnError(status);
             }
+        }
+    }
+
+    // =========================================================================
+    // GroupSendEndorsement (Signal Groups V2 / Multi-Recipient Message Auth)
+    // =========================================================================
+
+    public static ulong GroupSendEndorsementDefaultExpiration(ulong currentTimeEpochSeconds)
+    {
+        int status = Native.signal_zkgroup_group_send_endorsement_default_expiration(
+            currentTimeEpochSeconds,
+            out ulong expiration);
+        ThrowOnError(status);
+        return expiration;
+    }
+
+    public static byte[] IssueGroupSendEndorsements(
+        ServerSecretParamsSafeHandle serverSecretParams,
+        ReadOnlySpan<byte> memberUuidCiphertextsConcat65,
+        ulong expirationEpochSeconds,
+        ReadOnlySpan<byte> randomness32)
+    {
+        ArgumentNullException.ThrowIfNull(serverSecretParams);
+        if (memberUuidCiphertextsConcat65.IsEmpty || memberUuidCiphertextsConcat65.Length % UuidCiphertextLength != 0)
+            throw new ArgumentException($"Member UUID ciphertexts must be a non-empty multiple of {UuidCiphertextLength} bytes.", nameof(memberUuidCiphertextsConcat65));
+        if (randomness32.Length != GroupMasterKeyLength)
+            throw new ArgumentException($"Randomness must be exactly {GroupMasterKeyLength} bytes.", nameof(randomness32));
+
+        nuint memberCount = (nuint)(memberUuidCiphertextsConcat65.Length / UuidCiphertextLength);
+        bool addedRef = false;
+        try
+        {
+            serverSecretParams.DangerousAddRef(ref addedRef);
+            unsafe
+            {
+                fixed (byte* pCt = memberUuidCiphertextsConcat65)
+                fixed (byte* pRand = randomness32)
+                {
+                    int status = Native.signal_zkgroup_group_send_endorsements_issue(
+                        serverSecretParams.DangerousGetHandle(),
+                        pCt,
+                        memberCount,
+                        expirationEpochSeconds,
+                        pRand,
+                        (nuint)randomness32.Length,
+                        out byte* outPtr,
+                        out nuint outLen);
+                    try
+                    {
+                        ThrowOnError(status);
+                        byte[] result = new byte[(int)outLen];
+                        new ReadOnlySpan<byte>(outPtr, (int)outLen).CopyTo(result);
+                        return result;
+                    }
+                    finally
+                    {
+                        if (outPtr != null)
+                            Native.signal_zkgroup_free_bytes(outPtr, outLen);
+                    }
+                }
+            }
+        }
+        finally
+        {
+            if (addedRef) serverSecretParams.DangerousRelease();
+        }
+    }
+
+    public static ulong GetGroupSendEndorsementsResponseExpiration(ReadOnlySpan<byte> responseBytes)
+    {
+        if (responseBytes.IsEmpty)
+            throw new ArgumentException("Response bytes cannot be empty.", nameof(responseBytes));
+
+        unsafe
+        {
+            fixed (byte* pResp = responseBytes)
+            {
+                int status = Native.signal_zkgroup_group_send_endorsements_response_get_expiration(
+                    pResp,
+                    (nuint)responseBytes.Length,
+                    out ulong expiration);
+                ThrowOnError(status);
+                return expiration;
+            }
+        }
+    }
+
+    public static byte[][] ReceiveGroupSendEndorsements(
+        ReadOnlySpan<byte> responseBytes,
+        ReadOnlySpan<byte> memberAciBytesConcat16,
+        ulong nowEpochSeconds,
+        GroupSecretParamsSafeHandle groupSecretParams,
+        ServerPublicParamsSafeHandle serverPublicParams)
+    {
+        ArgumentNullException.ThrowIfNull(groupSecretParams);
+        ArgumentNullException.ThrowIfNull(serverPublicParams);
+        if (responseBytes.IsEmpty)
+            throw new ArgumentException("Response bytes cannot be empty.", nameof(responseBytes));
+        if (memberAciBytesConcat16.IsEmpty || memberAciBytesConcat16.Length % UuidLength != 0)
+            throw new ArgumentException($"Member ACIs must be a non-empty multiple of {UuidLength} bytes.", nameof(memberAciBytesConcat16));
+
+        int memberCount = memberAciBytesConcat16.Length / UuidLength;
+        bool addedGroupRef = false;
+        bool addedServerRef = false;
+        try
+        {
+            groupSecretParams.DangerousAddRef(ref addedGroupRef);
+            serverPublicParams.DangerousAddRef(ref addedServerRef);
+            unsafe
+            {
+                fixed (byte* pResp = responseBytes)
+                fixed (byte* pAcis = memberAciBytesConcat16)
+                {
+                    int status = Native.signal_zkgroup_group_send_endorsements_receive(
+                        pResp,
+                        (nuint)responseBytes.Length,
+                        pAcis,
+                        (nuint)memberCount,
+                        nowEpochSeconds,
+                        groupSecretParams.DangerousGetHandle(),
+                        serverPublicParams.DangerousGetHandle(),
+                        out byte* outPtr,
+                        out nuint outTotalLen,
+                        out nuint outSingleLen);
+                    try
+                    {
+                        ThrowOnError(status);
+                        int singleLen = (int)outSingleLen;
+                        var concatSpan = new ReadOnlySpan<byte>(outPtr, (int)outTotalLen);
+                        byte[][] results = new byte[memberCount][];
+                        for (int i = 0; i < memberCount; i++)
+                        {
+                            results[i] = concatSpan.Slice(i * singleLen, singleLen).ToArray();
+                        }
+                        return results;
+                    }
+                    finally
+                    {
+                        if (outPtr != null)
+                            Native.signal_zkgroup_free_bytes(outPtr, outTotalLen);
+                    }
+                }
+            }
+        }
+        finally
+        {
+            if (addedServerRef) serverPublicParams.DangerousRelease();
+            if (addedGroupRef) groupSecretParams.DangerousRelease();
+        }
+    }
+
+    public static byte[] CombineGroupSendEndorsements(IReadOnlyList<byte[]> endorsements)
+    {
+        ArgumentNullException.ThrowIfNull(endorsements);
+        if (endorsements.Count == 0)
+            throw new ArgumentException("At least one endorsement is required.", nameof(endorsements));
+
+        int singleLen = endorsements[0]?.Length ?? 0;
+        if (singleLen == 0)
+            throw new ArgumentException("Endorsement bytes cannot be empty.", nameof(endorsements));
+
+        byte[] concat = new byte[singleLen * endorsements.Count];
+        for (int i = 0; i < endorsements.Count; i++)
+        {
+            if (endorsements[i] is null || endorsements[i].Length != singleLen)
+                throw new ArgumentException("All endorsements must have the same non-zero byte length.", nameof(endorsements));
+            endorsements[i].CopyTo(concat, i * singleLen);
+        }
+
+        unsafe
+        {
+            fixed (byte* pConcat = concat)
+            {
+                int status = Native.signal_zkgroup_group_send_endorsement_combine(
+                    pConcat,
+                    (nuint)singleLen,
+                    (nuint)endorsements.Count,
+                    out byte* outPtr,
+                    out nuint outLen);
+                try
+                {
+                    ThrowOnError(status);
+                    byte[] result = new byte[(int)outLen];
+                    new ReadOnlySpan<byte>(outPtr, (int)outLen).CopyTo(result);
+                    return result;
+                }
+                finally
+                {
+                    if (outPtr != null)
+                        Native.signal_zkgroup_free_bytes(outPtr, outLen);
+                }
+            }
+        }
+    }
+
+    public static byte[] RemoveGroupSendEndorsement(ReadOnlySpan<byte> combinedEndorsementBytes, ReadOnlySpan<byte> endorsementToRemoveBytes)
+    {
+        if (combinedEndorsementBytes.IsEmpty)
+            throw new ArgumentException("Combined endorsement bytes cannot be empty.", nameof(combinedEndorsementBytes));
+        if (endorsementToRemoveBytes.IsEmpty)
+            throw new ArgumentException("Endorsement to remove bytes cannot be empty.", nameof(endorsementToRemoveBytes));
+
+        unsafe
+        {
+            fixed (byte* pCombined = combinedEndorsementBytes)
+            fixed (byte* pRemove = endorsementToRemoveBytes)
+            {
+                int status = Native.signal_zkgroup_group_send_endorsement_remove(
+                    pCombined,
+                    (nuint)combinedEndorsementBytes.Length,
+                    pRemove,
+                    (nuint)endorsementToRemoveBytes.Length,
+                    out byte* outPtr,
+                    out nuint outLen);
+                try
+                {
+                    ThrowOnError(status);
+                    byte[] result = new byte[(int)outLen];
+                    new ReadOnlySpan<byte>(outPtr, (int)outLen).CopyTo(result);
+                    return result;
+                }
+                finally
+                {
+                    if (outPtr != null)
+                        Native.signal_zkgroup_free_bytes(outPtr, outLen);
+                }
+            }
+        }
+    }
+
+    public static byte[] CreateGroupSendFullToken(
+        ReadOnlySpan<byte> endorsementBytes,
+        GroupSecretParamsSafeHandle groupSecretParams,
+        ulong expirationEpochSeconds)
+    {
+        ArgumentNullException.ThrowIfNull(groupSecretParams);
+        if (endorsementBytes.IsEmpty)
+            throw new ArgumentException("Endorsement bytes cannot be empty.", nameof(endorsementBytes));
+
+        bool addedRef = false;
+        try
+        {
+            groupSecretParams.DangerousAddRef(ref addedRef);
+            unsafe
+            {
+                fixed (byte* pEnd = endorsementBytes)
+                {
+                    int status = Native.signal_zkgroup_group_send_endorsement_to_full_token(
+                        pEnd,
+                        (nuint)endorsementBytes.Length,
+                        groupSecretParams.DangerousGetHandle(),
+                        expirationEpochSeconds,
+                        out byte* outPtr,
+                        out nuint outLen);
+                    try
+                    {
+                        ThrowOnError(status);
+                        byte[] result = new byte[(int)outLen];
+                        new ReadOnlySpan<byte>(outPtr, (int)outLen).CopyTo(result);
+                        return result;
+                    }
+                    finally
+                    {
+                        if (outPtr != null)
+                            Native.signal_zkgroup_free_bytes(outPtr, outLen);
+                    }
+                }
+            }
+        }
+        finally
+        {
+            if (addedRef) groupSecretParams.DangerousRelease();
+        }
+    }
+
+    public static bool VerifyGroupSendFullToken(
+        ReadOnlySpan<byte> fullTokenBytes,
+        ReadOnlySpan<byte> recipientAciBytesConcat16,
+        ulong nowEpochSeconds,
+        ServerSecretParamsSafeHandle serverSecretParams)
+    {
+        ArgumentNullException.ThrowIfNull(serverSecretParams);
+        if (fullTokenBytes.IsEmpty)
+            throw new ArgumentException("Full token bytes cannot be empty.", nameof(fullTokenBytes));
+        if (recipientAciBytesConcat16.IsEmpty || recipientAciBytesConcat16.Length % UuidLength != 0)
+            throw new ArgumentException($"Recipient ACIs must be a non-empty multiple of {UuidLength} bytes.", nameof(recipientAciBytesConcat16));
+
+        nuint recipientCount = (nuint)(recipientAciBytesConcat16.Length / UuidLength);
+        bool addedRef = false;
+        try
+        {
+            serverSecretParams.DangerousAddRef(ref addedRef);
+            unsafe
+            {
+                fixed (byte* pTok = fullTokenBytes)
+                fixed (byte* pAcis = recipientAciBytesConcat16)
+                {
+                    int status = Native.signal_zkgroup_group_send_full_token_verify(
+                        pTok,
+                        (nuint)fullTokenBytes.Length,
+                        pAcis,
+                        recipientCount,
+                        nowEpochSeconds,
+                        serverSecretParams.DangerousGetHandle());
+                    if (status == StatusOk)
+                        return true;
+                    if (status == StatusVerificationFailure)
+                        return false;
+                    ThrowOnError(status);
+                    return false;
+                }
+            }
+        }
+        finally
+        {
+            if (addedRef) serverSecretParams.DangerousRelease();
         }
     }
 

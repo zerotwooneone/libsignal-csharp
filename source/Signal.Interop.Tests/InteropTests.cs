@@ -984,4 +984,188 @@ public class InteropTests
         Assert.Equal(ssSender, ssReceiver);
         Assert.NotEqual(new byte[32], ssSender);
     }
+
+    [Fact]
+    public void GroupSendEndorsement_IssueReceiveCombineRemoveVerify_FullLifecycleSucceeds()
+    {
+        byte[] serverRand = new byte[32];
+        byte[] groupRand = new byte[32];
+        byte[] issueRand = new byte[32];
+        System.Security.Cryptography.RandomNumberGenerator.Fill(serverRand);
+        System.Security.Cryptography.RandomNumberGenerator.Fill(groupRand);
+        System.Security.Cryptography.RandomNumberGenerator.Fill(issueRand);
+
+        byte[] aliceAci = Guid.NewGuid().ToByteArray();
+        byte[] bobAci = Guid.NewGuid().ToByteArray();
+        byte[] charlieAci = Guid.NewGuid().ToByteArray();
+
+        using var serverSecret = SignalCrypto.GenerateServerSecretParams(serverRand);
+        using var serverPublic = SignalCrypto.GetServerPublicParams(serverSecret);
+        using var groupSecret = SignalCrypto.GenerateGroupSecretParams(groupRand);
+
+        byte[] aliceCt = SignalCrypto.EncryptAci(groupSecret, aliceAci);
+        byte[] bobCt = SignalCrypto.EncryptAci(groupSecret, bobAci);
+        byte[] charlieCt = SignalCrypto.EncryptAci(groupSecret, charlieAci);
+
+        byte[] memberCts = [.. aliceCt, .. bobCt, .. charlieCt];
+        byte[] memberAcis = [.. aliceAci, .. bobAci, .. charlieAci];
+
+        ulong now = (ulong)DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        ulong expiration = SignalCrypto.GroupSendEndorsementDefaultExpiration(now);
+        Assert.True(expiration > now);
+
+        byte[] responseBytes = SignalCrypto.IssueGroupSendEndorsements(serverSecret, memberCts, expiration, issueRand);
+        Assert.Equal(expiration, SignalCrypto.GetGroupSendEndorsementsResponseExpiration(responseBytes));
+
+        byte[][] endorsements = SignalCrypto.ReceiveGroupSendEndorsements(
+            responseBytes, memberAcis, now, groupSecret, serverPublic);
+        Assert.Equal(3, endorsements.Length);
+
+        // Single-member endorsement (Bob)
+        byte[] bobToken = SignalCrypto.CreateGroupSendFullToken(endorsements[1], groupSecret, expiration);
+        Assert.True(SignalCrypto.VerifyGroupSendFullToken(bobToken, bobAci, now, serverSecret));
+        Assert.False(SignalCrypto.VerifyGroupSendFullToken(bobToken, charlieAci, now, serverSecret));
+
+        // Combined endorsement (Bob + Charlie)
+        byte[] bobAndCharlieEndorsement = SignalCrypto.CombineGroupSendEndorsements([endorsements[1], endorsements[2]]);
+        byte[] bobAndCharlieToken = SignalCrypto.CreateGroupSendFullToken(bobAndCharlieEndorsement, groupSecret, expiration);
+        byte[] bobAndCharlieAcis = [.. bobAci, .. charlieAci];
+        Assert.True(SignalCrypto.VerifyGroupSendFullToken(bobAndCharlieToken, bobAndCharlieAcis, now, serverSecret));
+
+        // Remove Charlie from combined -> valid for Bob only
+        byte[] bobOnlyEndorsement = SignalCrypto.RemoveGroupSendEndorsement(bobAndCharlieEndorsement, endorsements[2]);
+        byte[] bobOnlyToken = SignalCrypto.CreateGroupSendFullToken(bobOnlyEndorsement, groupSecret, expiration);
+        Assert.True(SignalCrypto.VerifyGroupSendFullToken(bobOnlyToken, bobAci, now, serverSecret));
+        Assert.False(SignalCrypto.VerifyGroupSendFullToken(bobOnlyToken, bobAndCharlieAcis, now, serverSecret));
+    }
+
+    [Fact]
+    public void GroupSendEndorsement_ExpiredOrWrongRecipient_FailsVerification()
+    {
+        byte[] serverRand = new byte[32];
+        byte[] groupRand = new byte[32];
+        byte[] issueRand = new byte[32];
+        System.Security.Cryptography.RandomNumberGenerator.Fill(serverRand);
+        System.Security.Cryptography.RandomNumberGenerator.Fill(groupRand);
+        System.Security.Cryptography.RandomNumberGenerator.Fill(issueRand);
+
+        byte[] aliceAci = Guid.NewGuid().ToByteArray();
+        byte[] bobAci = Guid.NewGuid().ToByteArray();
+        byte[] outsiderAci = Guid.NewGuid().ToByteArray();
+
+        using var serverSecret = SignalCrypto.GenerateServerSecretParams(serverRand);
+        using var serverPublic = SignalCrypto.GetServerPublicParams(serverSecret);
+        using var groupSecret = SignalCrypto.GenerateGroupSecretParams(groupRand);
+
+        byte[] memberCts = [.. SignalCrypto.EncryptAci(groupSecret, aliceAci), .. SignalCrypto.EncryptAci(groupSecret, bobAci)];
+        byte[] memberAcis = [.. aliceAci, .. bobAci];
+
+        ulong now = (ulong)DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        ulong expiration = SignalCrypto.GroupSendEndorsementDefaultExpiration(now);
+
+        byte[] responseBytes = SignalCrypto.IssueGroupSendEndorsements(serverSecret, memberCts, expiration, issueRand);
+        byte[][] endorsements = SignalCrypto.ReceiveGroupSendEndorsements(responseBytes, memberAcis, now, groupSecret, serverPublic);
+        byte[] bobToken = SignalCrypto.CreateGroupSendFullToken(endorsements[1], groupSecret, expiration);
+
+        // Wrong recipient
+        Assert.False(SignalCrypto.VerifyGroupSendFullToken(bobToken, outsiderAci, now, serverSecret));
+        // Expired timestamp
+        Assert.False(SignalCrypto.VerifyGroupSendFullToken(bobToken, bobAci, expiration + 1, serverSecret));
+    }
+
+    [Fact]
+    public void GroupSendEndorsement_ReceiveWithMismatchedMemberList_ThrowsCryptographicException()
+    {
+        byte[] serverRand = new byte[32];
+        byte[] groupRand = new byte[32];
+        byte[] issueRand = new byte[32];
+        System.Security.Cryptography.RandomNumberGenerator.Fill(serverRand);
+        System.Security.Cryptography.RandomNumberGenerator.Fill(groupRand);
+        System.Security.Cryptography.RandomNumberGenerator.Fill(issueRand);
+
+        byte[] aliceAci = Guid.NewGuid().ToByteArray();
+        byte[] bobAci = Guid.NewGuid().ToByteArray();
+        byte[] malloryAci = Guid.NewGuid().ToByteArray();
+
+        using var serverSecret = SignalCrypto.GenerateServerSecretParams(serverRand);
+        using var serverPublic = SignalCrypto.GetServerPublicParams(serverSecret);
+        using var groupSecret = SignalCrypto.GenerateGroupSecretParams(groupRand);
+
+        byte[] memberCts = [.. SignalCrypto.EncryptAci(groupSecret, aliceAci), .. SignalCrypto.EncryptAci(groupSecret, bobAci)];
+        byte[] wrongAcis = [.. aliceAci, .. malloryAci];
+
+        ulong now = (ulong)DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        ulong expiration = SignalCrypto.GroupSendEndorsementDefaultExpiration(now);
+
+        byte[] responseBytes = SignalCrypto.IssueGroupSendEndorsements(serverSecret, memberCts, expiration, issueRand);
+
+        Assert.Throws<System.Security.Cryptography.CryptographicException>(() =>
+            SignalCrypto.ReceiveGroupSendEndorsements(responseBytes, wrongAcis, now, groupSecret, serverPublic));
+    }
+
+    [Fact]
+    public void GroupSendEndorsement_CombineAndVerification_AreOrderIndependentAndSymmetricAcrossMembers()
+    {
+        byte[] serverRand = new byte[32];
+        byte[] groupRand = new byte[32];
+        byte[] issueRand = new byte[32];
+        System.Security.Cryptography.RandomNumberGenerator.Fill(serverRand);
+        System.Security.Cryptography.RandomNumberGenerator.Fill(groupRand);
+        System.Security.Cryptography.RandomNumberGenerator.Fill(issueRand);
+
+        byte[] aliceAci = Guid.NewGuid().ToByteArray();
+        byte[] bobAci = Guid.NewGuid().ToByteArray();
+        byte[] charlieAci = Guid.NewGuid().ToByteArray();
+
+        using var serverSecret = SignalCrypto.GenerateServerSecretParams(serverRand);
+        using var serverPublic = SignalCrypto.GetServerPublicParams(serverSecret);
+        using var groupSecret = SignalCrypto.GenerateGroupSecretParams(groupRand);
+
+        // Server issues a single response for {Alice, Bob, Charlie}
+        byte[] memberCts =
+        [
+            .. SignalCrypto.EncryptAci(groupSecret, aliceAci),
+            .. SignalCrypto.EncryptAci(groupSecret, bobAci),
+            .. SignalCrypto.EncryptAci(groupSecret, charlieAci)
+        ];
+
+        ulong now = (ulong)DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        ulong expiration = SignalCrypto.GroupSendEndorsementDefaultExpiration(now);
+        byte[] responseBytes = SignalCrypto.IssueGroupSendEndorsements(serverSecret, memberCts, expiration, issueRand);
+
+        // Alice receives in order [Alice, Bob, Charlie]; Bob receives the SAME response in reversed order [Charlie, Bob, Alice]
+        byte[][] aliceView = SignalCrypto.ReceiveGroupSendEndorsements(
+            responseBytes, [.. aliceAci, .. bobAci, .. charlieAci], now, groupSecret, serverPublic);
+        byte[][] bobView = SignalCrypto.ReceiveGroupSendEndorsements(
+            responseBytes, [.. charlieAci, .. bobAci, .. aliceAci], now, groupSecret, serverPublic);
+
+        // Individual endorsements must match identically across member perspectives
+        Assert.Equal(aliceView[0], bobView[2]); // Alice
+        Assert.Equal(aliceView[1], bobView[1]); // Bob
+        Assert.Equal(aliceView[2], bobView[0]); // Charlie
+
+        // Combine commutativity: Combine([Bob, Charlie]) == Combine([Charlie, Bob])
+        byte[] bc = SignalCrypto.CombineGroupSendEndorsements([aliceView[1], aliceView[2]]);
+        byte[] cb = SignalCrypto.CombineGroupSendEndorsements([aliceView[2], aliceView[1]]);
+        Assert.Equal(bc, cb);
+
+        // Algebraic inverse: Remove(Combine([Alice, Bob, Charlie]), Alice) == Combine([Bob, Charlie])
+        byte[] all = SignalCrypto.CombineGroupSendEndorsements([aliceView[0], aliceView[1], aliceView[2]]);
+        byte[] allMinusAlice = SignalCrypto.RemoveGroupSendEndorsement(all, aliceView[0]);
+        Assert.Equal(bc, allMinusAlice);
+
+        // Alice -> {Bob, Charlie} verifies in EITHER recipient order; Bob -> {Alice, Charlie} verifies symmetrically
+        byte[] aliceToOthersToken = SignalCrypto.CreateGroupSendFullToken(bc, groupSecret, expiration);
+        Assert.True(SignalCrypto.VerifyGroupSendFullToken(aliceToOthersToken, [.. bobAci, .. charlieAci], now, serverSecret));
+        Assert.True(SignalCrypto.VerifyGroupSendFullToken(aliceToOthersToken, [.. charlieAci, .. bobAci], now, serverSecret));
+
+        byte[] ac = SignalCrypto.CombineGroupSendEndorsements([bobView[2], bobView[0]]); // Alice + Charlie
+        byte[] bobToOthersToken = SignalCrypto.CreateGroupSendFullToken(ac, groupSecret, expiration);
+        Assert.True(SignalCrypto.VerifyGroupSendFullToken(bobToOthersToken, [.. aliceAci, .. charlieAci], now, serverSecret));
+        Assert.True(SignalCrypto.VerifyGroupSendFullToken(bobToOthersToken, [.. charlieAci, .. aliceAci], now, serverSecret));
+
+        // Cross-check: Alice's token must NOT verify for Bob's recipient set and vice versa
+        Assert.False(SignalCrypto.VerifyGroupSendFullToken(aliceToOthersToken, [.. aliceAci, .. charlieAci], now, serverSecret));
+        Assert.False(SignalCrypto.VerifyGroupSendFullToken(bobToOthersToken, [.. bobAci, .. charlieAci], now, serverSecret));
+    }
 }

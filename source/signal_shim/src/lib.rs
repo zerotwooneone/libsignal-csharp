@@ -2597,6 +2597,490 @@ pub extern "C" fn signal_crypto_kyber1024_decapsulate(
     }
 }
 
+// =============================================================================
+// GroupSendEndorsement (Signal Groups V2 / Multi-Recipient Message Authorization)
+// =============================================================================
+
+fn write_owned_bytes_out(
+    bytes: Vec<u8>,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    let boxed: Box<[u8]> = bytes.into_boxed_slice();
+    let len = boxed.len();
+    let ptr = Box::into_raw(boxed) as *mut u8;
+    unsafe {
+        *out_ptr = ptr;
+        *out_len = len;
+    }
+    STATUS_OK
+}
+
+#[no_mangle]
+pub extern "C" fn signal_zkgroup_free_bytes(ptr: *mut u8, len: usize) {
+    if ptr.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+        let slice_ptr = std::ptr::slice_from_raw_parts_mut(ptr, len);
+        let mut boxed = Box::from_raw(slice_ptr);
+        boxed.zeroize();
+        drop(boxed);
+    }));
+}
+
+#[no_mangle]
+pub extern "C" fn signal_zkgroup_group_send_endorsement_default_expiration(
+    current_time_epoch_seconds: u64,
+    out_expiration_epoch_seconds: *mut u64,
+) -> i32 {
+    if out_expiration_epoch_seconds.is_null() {
+        return STATUS_INVALID_ARGUMENT;
+    }
+
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let expiration = zkgroup::groups::GroupSendEndorsementsResponse::default_expiration(
+            Timestamp::from_epoch_seconds(current_time_epoch_seconds),
+        );
+        unsafe {
+            *out_expiration_epoch_seconds = expiration.epoch_seconds();
+        }
+        STATUS_OK
+    }));
+
+    match result {
+        Ok(code) => code,
+        Err(_) => STATUS_PANIC,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn signal_zkgroup_group_send_endorsements_issue(
+    server_secret_params: *const c_void,
+    member_uuid_ciphertexts_concat: *const u8,
+    member_count: usize,
+    expiration_epoch_seconds: u64,
+    randomness32: *const u8,
+    randomness_len: usize,
+    out_response_bytes: *mut *mut u8,
+    out_response_len: *mut usize,
+) -> i32 {
+    if !out_response_bytes.is_null() {
+        unsafe { *out_response_bytes = std::ptr::null_mut(); }
+    }
+    if !out_response_len.is_null() {
+        unsafe { *out_response_len = 0; }
+    }
+
+    if server_secret_params.is_null()
+        || member_uuid_ciphertexts_concat.is_null()
+        || member_count == 0
+        || randomness32.is_null()
+        || randomness_len != GROUP_MASTER_KEY_LEN
+        || out_response_bytes.is_null()
+        || out_response_len.is_null()
+    {
+        return STATUS_INVALID_ARGUMENT;
+    }
+
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let server_params = unsafe { &*server_secret_params.cast::<ServerSecretParams>() };
+        let total_ct_len = match member_count.checked_mul(UUID_CIPHERTEXT_LEN) {
+            Some(v) => v,
+            None => return STATUS_INVALID_ARGUMENT,
+        };
+        let ct_concat = unsafe { std::slice::from_raw_parts(member_uuid_ciphertexts_concat, total_ct_len) };
+        let mut ciphertexts = Vec::with_capacity(member_count);
+        for chunk in ct_concat.chunks_exact(UUID_CIPHERTEXT_LEN) {
+            match zkgroup::deserialize::<zkgroup::groups::UuidCiphertext>(chunk) {
+                Ok(ct) => ciphertexts.push(ct),
+                Err(_) => return STATUS_DESERIALIZATION_FAILURE,
+            }
+        }
+
+        let mut rand_arr = [0u8; 32];
+        let rand_slice = unsafe { std::slice::from_raw_parts(randomness32, 32) };
+        rand_arr.copy_from_slice(rand_slice);
+
+        let key_pair = zkgroup::groups::GroupSendDerivedKeyPair::for_expiration(
+            Timestamp::from_epoch_seconds(expiration_epoch_seconds),
+            server_params,
+        );
+        let response = zkgroup::groups::GroupSendEndorsementsResponse::issue(
+            ciphertexts,
+            &key_pair,
+            rand_arr,
+        );
+        rand_arr.zeroize();
+
+        let serialized = zkgroup::serialize(&response);
+        write_owned_bytes_out(serialized, out_response_bytes, out_response_len)
+    }));
+
+    match result {
+        Ok(code) => code,
+        Err(_) => {
+            unsafe {
+                *out_response_bytes = std::ptr::null_mut();
+                *out_response_len = 0;
+            }
+            STATUS_PANIC
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn signal_zkgroup_group_send_endorsements_response_get_expiration(
+    response_bytes: *const u8,
+    response_len: usize,
+    out_expiration_epoch_seconds: *mut u64,
+) -> i32 {
+    if response_bytes.is_null() || response_len == 0 || out_expiration_epoch_seconds.is_null() {
+        return STATUS_INVALID_ARGUMENT;
+    }
+
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let slice = unsafe { std::slice::from_raw_parts(response_bytes, response_len) };
+        let response = match zkgroup::deserialize::<zkgroup::groups::GroupSendEndorsementsResponse>(slice) {
+            Ok(r) => r,
+            Err(_) => return STATUS_DESERIALIZATION_FAILURE,
+        };
+        unsafe {
+            *out_expiration_epoch_seconds = response.expiration().epoch_seconds();
+        }
+        STATUS_OK
+    }));
+
+    match result {
+        Ok(code) => code,
+        Err(_) => STATUS_PANIC,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn signal_zkgroup_group_send_endorsements_receive(
+    response_bytes: *const u8,
+    response_len: usize,
+    member_acis_concat16: *const u8,
+    member_count: usize,
+    now_epoch_seconds: u64,
+    group_secret_params: *const c_void,
+    server_public_params: *const c_void,
+    out_endorsements_concat: *mut *mut u8,
+    out_total_len: *mut usize,
+    out_endorsement_len: *mut usize,
+) -> i32 {
+    if !out_endorsements_concat.is_null() {
+        unsafe { *out_endorsements_concat = std::ptr::null_mut(); }
+    }
+    if !out_total_len.is_null() {
+        unsafe { *out_total_len = 0; }
+    }
+    if !out_endorsement_len.is_null() {
+        unsafe { *out_endorsement_len = 0; }
+    }
+
+    if response_bytes.is_null()
+        || response_len == 0
+        || member_acis_concat16.is_null()
+        || member_count == 0
+        || group_secret_params.is_null()
+        || server_public_params.is_null()
+        || out_endorsements_concat.is_null()
+        || out_total_len.is_null()
+        || out_endorsement_len.is_null()
+    {
+        return STATUS_INVALID_ARGUMENT;
+    }
+
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let slice = unsafe { std::slice::from_raw_parts(response_bytes, response_len) };
+        let response = match zkgroup::deserialize::<zkgroup::groups::GroupSendEndorsementsResponse>(slice) {
+            Ok(r) => r,
+            Err(_) => return STATUS_DESERIALIZATION_FAILURE,
+        };
+
+        let total_aci_len = match member_count.checked_mul(UUID_LEN) {
+            Some(v) => v,
+            None => return STATUS_INVALID_ARGUMENT,
+        };
+        let aci_concat = unsafe { std::slice::from_raw_parts(member_acis_concat16, total_aci_len) };
+        let mut service_ids = Vec::with_capacity(member_count);
+        for chunk in aci_concat.chunks_exact(UUID_LEN) {
+            let mut arr = [0u8; 16];
+            arr.copy_from_slice(chunk);
+            service_ids.push(ServiceId::Aci(Aci::from_uuid_bytes(arr)));
+        }
+
+        let group_params = unsafe { &*group_secret_params.cast::<GroupSecretParams>() };
+        let server_pub = unsafe { &*server_public_params.cast::<ServerPublicParams>() };
+
+        let received = match response.receive_with_service_ids_single_threaded(
+            service_ids,
+            Timestamp::from_epoch_seconds(now_epoch_seconds),
+            group_params,
+            server_pub,
+        ) {
+            Ok(r) => r,
+            Err(_) => return STATUS_VERIFICATION_FAILURE,
+        };
+
+        if received.len() != member_count {
+            return STATUS_VERIFICATION_FAILURE;
+        }
+
+        let mut concat = Vec::new();
+        let mut single_len: usize = 0;
+        for item in received {
+            let bytes = zkgroup::serialize(&item.compressed);
+            if single_len == 0 {
+                single_len = bytes.len();
+            } else if bytes.len() != single_len {
+                return STATUS_PANIC;
+            }
+            concat.extend_from_slice(&bytes);
+        }
+
+        unsafe {
+            *out_endorsement_len = single_len;
+        }
+        write_owned_bytes_out(concat, out_endorsements_concat, out_total_len)
+    }));
+
+    match result {
+        Ok(code) => code,
+        Err(_) => {
+            unsafe {
+                *out_endorsements_concat = std::ptr::null_mut();
+                *out_total_len = 0;
+                *out_endorsement_len = 0;
+            }
+            STATUS_PANIC
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn signal_zkgroup_group_send_endorsement_combine(
+    endorsements_concat: *const u8,
+    endorsement_len: usize,
+    count: usize,
+    out_combined_bytes: *mut *mut u8,
+    out_combined_len: *mut usize,
+) -> i32 {
+    if !out_combined_bytes.is_null() {
+        unsafe { *out_combined_bytes = std::ptr::null_mut(); }
+    }
+    if !out_combined_len.is_null() {
+        unsafe { *out_combined_len = 0; }
+    }
+
+    if endorsements_concat.is_null()
+        || endorsement_len == 0
+        || count == 0
+        || out_combined_bytes.is_null()
+        || out_combined_len.is_null()
+    {
+        return STATUS_INVALID_ARGUMENT;
+    }
+
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let total_len = match endorsement_len.checked_mul(count) {
+            Some(v) => v,
+            None => return STATUS_INVALID_ARGUMENT,
+        };
+        let concat = unsafe { std::slice::from_raw_parts(endorsements_concat, total_len) };
+        let mut parsed = Vec::with_capacity(count);
+        for chunk in concat.chunks_exact(endorsement_len) {
+            match zkgroup::deserialize::<zkgroup::groups::GroupSendEndorsement>(chunk) {
+                Ok(e) => parsed.push(e),
+                Err(_) => return STATUS_DESERIALIZATION_FAILURE,
+            }
+        }
+
+        let combined = zkgroup::groups::GroupSendEndorsement::combine(parsed);
+        let serialized = zkgroup::serialize(&combined);
+        write_owned_bytes_out(serialized, out_combined_bytes, out_combined_len)
+    }));
+
+    match result {
+        Ok(code) => code,
+        Err(_) => {
+            unsafe {
+                *out_combined_bytes = std::ptr::null_mut();
+                *out_combined_len = 0;
+            }
+            STATUS_PANIC
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn signal_zkgroup_group_send_endorsement_remove(
+    combined_bytes: *const u8,
+    combined_len: usize,
+    to_remove_bytes: *const u8,
+    to_remove_len: usize,
+    out_result_bytes: *mut *mut u8,
+    out_result_len: *mut usize,
+) -> i32 {
+    if !out_result_bytes.is_null() {
+        unsafe { *out_result_bytes = std::ptr::null_mut(); }
+    }
+    if !out_result_len.is_null() {
+        unsafe { *out_result_len = 0; }
+    }
+
+    if combined_bytes.is_null()
+        || combined_len == 0
+        || to_remove_bytes.is_null()
+        || to_remove_len == 0
+        || out_result_bytes.is_null()
+        || out_result_len.is_null()
+    {
+        return STATUS_INVALID_ARGUMENT;
+    }
+
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let combined_slice = unsafe { std::slice::from_raw_parts(combined_bytes, combined_len) };
+        let remove_slice = unsafe { std::slice::from_raw_parts(to_remove_bytes, to_remove_len) };
+
+        let combined = match zkgroup::deserialize::<zkgroup::groups::GroupSendEndorsement>(combined_slice) {
+            Ok(e) => e,
+            Err(_) => return STATUS_DESERIALIZATION_FAILURE,
+        };
+        let to_remove = match zkgroup::deserialize::<zkgroup::groups::GroupSendEndorsement>(remove_slice) {
+            Ok(e) => e,
+            Err(_) => return STATUS_DESERIALIZATION_FAILURE,
+        };
+
+        let updated = combined.remove(&to_remove);
+        let serialized = zkgroup::serialize(&updated);
+        write_owned_bytes_out(serialized, out_result_bytes, out_result_len)
+    }));
+
+    match result {
+        Ok(code) => code,
+        Err(_) => {
+            unsafe {
+                *out_result_bytes = std::ptr::null_mut();
+                *out_result_len = 0;
+            }
+            STATUS_PANIC
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn signal_zkgroup_group_send_endorsement_to_full_token(
+    endorsement_bytes: *const u8,
+    endorsement_len: usize,
+    group_secret_params: *const c_void,
+    expiration_epoch_seconds: u64,
+    out_token_bytes: *mut *mut u8,
+    out_token_len: *mut usize,
+) -> i32 {
+    if !out_token_bytes.is_null() {
+        unsafe { *out_token_bytes = std::ptr::null_mut(); }
+    }
+    if !out_token_len.is_null() {
+        unsafe { *out_token_len = 0; }
+    }
+
+    if endorsement_bytes.is_null()
+        || endorsement_len == 0
+        || group_secret_params.is_null()
+        || out_token_bytes.is_null()
+        || out_token_len.is_null()
+    {
+        return STATUS_INVALID_ARGUMENT;
+    }
+
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let slice = unsafe { std::slice::from_raw_parts(endorsement_bytes, endorsement_len) };
+        let endorsement = match zkgroup::deserialize::<zkgroup::groups::GroupSendEndorsement>(slice) {
+            Ok(e) => e,
+            Err(_) => return STATUS_DESERIALIZATION_FAILURE,
+        };
+        let group_params = unsafe { &*group_secret_params.cast::<GroupSecretParams>() };
+        let full_token = endorsement
+            .to_token(group_params)
+            .into_full_token(Timestamp::from_epoch_seconds(expiration_epoch_seconds));
+        let serialized = zkgroup::serialize(&full_token);
+        write_owned_bytes_out(serialized, out_token_bytes, out_token_len)
+    }));
+
+    match result {
+        Ok(code) => code,
+        Err(_) => {
+            unsafe {
+                *out_token_bytes = std::ptr::null_mut();
+                *out_token_len = 0;
+            }
+            STATUS_PANIC
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn signal_zkgroup_group_send_full_token_verify(
+    full_token_bytes: *const u8,
+    full_token_len: usize,
+    recipient_acis_concat16: *const u8,
+    recipient_count: usize,
+    now_epoch_seconds: u64,
+    server_secret_params: *const c_void,
+) -> i32 {
+    if full_token_bytes.is_null()
+        || full_token_len == 0
+        || recipient_acis_concat16.is_null()
+        || recipient_count == 0
+        || server_secret_params.is_null()
+    {
+        return STATUS_INVALID_ARGUMENT;
+    }
+
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let slice = unsafe { std::slice::from_raw_parts(full_token_bytes, full_token_len) };
+        let full_token = match zkgroup::deserialize::<zkgroup::groups::GroupSendFullToken>(slice) {
+            Ok(t) => t,
+            Err(_) => return STATUS_DESERIALIZATION_FAILURE,
+        };
+
+        let total_aci_len = match recipient_count.checked_mul(UUID_LEN) {
+            Some(v) => v,
+            None => return STATUS_INVALID_ARGUMENT,
+        };
+        let aci_concat = unsafe { std::slice::from_raw_parts(recipient_acis_concat16, total_aci_len) };
+        let mut service_ids = Vec::with_capacity(recipient_count);
+        for chunk in aci_concat.chunks_exact(UUID_LEN) {
+            let mut arr = [0u8; 16];
+            arr.copy_from_slice(chunk);
+            service_ids.push(ServiceId::Aci(Aci::from_uuid_bytes(arr)));
+        }
+
+        let server_params = unsafe { &*server_secret_params.cast::<ServerSecretParams>() };
+        let key_pair = zkgroup::groups::GroupSendDerivedKeyPair::for_expiration(
+            full_token.expiration(),
+            server_params,
+        );
+
+        match full_token.verify(
+            service_ids,
+            Timestamp::from_epoch_seconds(now_epoch_seconds),
+            &key_pair,
+        ) {
+            Ok(()) => STATUS_OK,
+            Err(_) => STATUS_VERIFICATION_FAILURE,
+        }
+    }));
+
+    match result {
+        Ok(code) => code,
+        Err(_) => STATUS_PANIC,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
