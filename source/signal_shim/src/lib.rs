@@ -3081,6 +3081,782 @@ pub extern "C" fn signal_zkgroup_group_send_full_token_verify(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Sealed Sender v1 (0x11) & v2 Multi-Recipient (0x23) backed by libsignal-protocol
+// ---------------------------------------------------------------------------
+
+struct SealedSenderIdentityStore {
+    identity_pair: libsignal_protocol::IdentityKeyPair,
+    remote_identities: std::collections::HashMap<String, libsignal_protocol::IdentityKey>,
+}
+
+#[async_trait::async_trait(?Send)]
+impl libsignal_protocol::IdentityKeyStore for SealedSenderIdentityStore {
+    async fn get_identity_key_pair(
+        &self,
+    ) -> Result<libsignal_protocol::IdentityKeyPair, libsignal_protocol::SignalProtocolError> {
+        Ok(self.identity_pair)
+    }
+
+    async fn get_local_registration_id(
+        &self,
+    ) -> Result<u32, libsignal_protocol::SignalProtocolError> {
+        Ok(1)
+    }
+
+    async fn save_identity(
+        &mut self,
+        address: &ProtocolAddress,
+        identity: &libsignal_protocol::IdentityKey,
+    ) -> Result<libsignal_protocol::IdentityChange, libsignal_protocol::SignalProtocolError> {
+        let prev = self
+            .remote_identities
+            .insert(address.name().to_owned(), *identity);
+        Ok(match prev {
+            Some(old) if old != *identity => libsignal_protocol::IdentityChange::ReplacedExisting,
+            _ => libsignal_protocol::IdentityChange::NewOrUnchanged,
+        })
+    }
+
+    async fn is_trusted_identity(
+        &self,
+        _address: &ProtocolAddress,
+        _identity: &libsignal_protocol::IdentityKey,
+        _direction: libsignal_protocol::Direction,
+    ) -> Result<bool, libsignal_protocol::SignalProtocolError> {
+        Ok(true)
+    }
+
+    async fn get_identity(
+        &self,
+        address: &ProtocolAddress,
+    ) -> Result<Option<libsignal_protocol::IdentityKey>, libsignal_protocol::SignalProtocolError>
+    {
+        Ok(self.remote_identities.get(address.name()).copied())
+    }
+}
+
+fn build_session_record_with_remote_registration_id(
+    reg_id: u32,
+) -> Result<libsignal_protocol::SessionRecord, libsignal_protocol::SignalProtocolError> {
+    // SessionStructure { uint32 remote_registration_id = 10; }
+    let mut session_bytes = Vec::with_capacity(6);
+    session_bytes.push((10u8 << 3) | 0u8);
+    let mut v = reg_id;
+    while v >= 0x80 {
+        session_bytes.push((v as u8 & 0x7F) | 0x80);
+        v >>= 7;
+    }
+    session_bytes.push(v as u8);
+
+    // RecordStructure { SessionStructure current_session = 1; }
+    let mut record_bytes = Vec::with_capacity(2 + session_bytes.len());
+    record_bytes.push((1u8 << 3) | 2u8);
+    record_bytes.push(session_bytes.len() as u8);
+    record_bytes.extend_from_slice(&session_bytes);
+
+    libsignal_protocol::SessionRecord::deserialize(&record_bytes)
+}
+
+#[no_mangle]
+pub extern "C" fn signal_sealed_sender_create_server_certificate(
+    key_id: u32,
+    server_public_key_32: *const u8,
+    trust_root_private_key_32: *const u8,
+    out_bytes: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    if !out_bytes.is_null() {
+        unsafe { *out_bytes = std::ptr::null_mut(); }
+    }
+    if !out_len.is_null() {
+        unsafe { *out_len = 0; }
+    }
+
+    if server_public_key_32.is_null()
+        || trust_root_private_key_32.is_null()
+        || out_bytes.is_null()
+        || out_len.is_null()
+    {
+        return STATUS_INVALID_ARGUMENT;
+    }
+
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let server_pub_slice = unsafe { std::slice::from_raw_parts(server_public_key_32, 32) };
+        let root_priv_slice = unsafe { std::slice::from_raw_parts(trust_root_private_key_32, 32) };
+
+        let server_pub = match PublicKey::from_djb_public_key_bytes(server_pub_slice) {
+            Ok(k) => k,
+            Err(_) => return STATUS_INVALID_ARGUMENT,
+        };
+        let root_priv = match PrivateKey::deserialize(root_priv_slice) {
+            Ok(k) => k,
+            Err(_) => return STATUS_INVALID_ARGUMENT,
+        };
+
+        let mut csprng = rng();
+        let cert = match libsignal_protocol::ServerCertificate::new(
+            key_id,
+            server_pub,
+            &root_priv,
+            &mut csprng,
+        ) {
+            Ok(c) => c,
+            Err(_) => return STATUS_INVALID_ARGUMENT,
+        };
+
+        let serialized = match cert.serialized() {
+            Ok(s) => s.to_vec(),
+            Err(_) => return STATUS_DESERIALIZATION_FAILURE,
+        };
+        write_owned_bytes_out(serialized, out_bytes, out_len)
+    }));
+
+    match result {
+        Ok(code) => code,
+        Err(_) => {
+            unsafe {
+                *out_bytes = std::ptr::null_mut();
+                *out_len = 0;
+            }
+            STATUS_PANIC
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn signal_sealed_sender_create_sender_certificate(
+    sender_aci_16: *const u8,
+    sender_device_id: u32,
+    sender_identity_key_32: *const u8,
+    expires_at_unix_ms: u64,
+    server_cert_bytes: *const u8,
+    server_cert_len: usize,
+    server_private_key_32: *const u8,
+    out_bytes: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    if !out_bytes.is_null() {
+        unsafe { *out_bytes = std::ptr::null_mut(); }
+    }
+    if !out_len.is_null() {
+        unsafe { *out_len = 0; }
+    }
+
+    if sender_aci_16.is_null()
+        || sender_identity_key_32.is_null()
+        || server_cert_bytes.is_null()
+        || server_cert_len == 0
+        || server_private_key_32.is_null()
+        || out_bytes.is_null()
+        || out_len.is_null()
+    {
+        return STATUS_INVALID_ARGUMENT;
+    }
+
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let aci_slice = unsafe { std::slice::from_raw_parts(sender_aci_16, UUID_LEN) };
+        let mut aci_arr = [0u8; UUID_LEN];
+        aci_arr.copy_from_slice(aci_slice);
+        let sender_uuid = ServiceId::Aci(Aci::from_uuid_bytes(aci_arr)).service_id_string();
+
+        let device_id_u8 = match u8::try_from(sender_device_id) {
+            Ok(v) => v,
+            Err(_) => return STATUS_INVALID_ARGUMENT,
+        };
+        let device_id = match libsignal_protocol::DeviceId::new(device_id_u8) {
+            Ok(d) => d,
+            Err(_) => return STATUS_INVALID_ARGUMENT,
+        };
+
+        let sender_ik_slice = unsafe { std::slice::from_raw_parts(sender_identity_key_32, 32) };
+        let sender_ik = match PublicKey::from_djb_public_key_bytes(sender_ik_slice) {
+            Ok(k) => k,
+            Err(_) => return STATUS_INVALID_ARGUMENT,
+        };
+
+        let server_cert_slice =
+            unsafe { std::slice::from_raw_parts(server_cert_bytes, server_cert_len) };
+        let server_cert = match libsignal_protocol::ServerCertificate::deserialize(server_cert_slice)
+        {
+            Ok(c) => c,
+            Err(_) => return STATUS_DESERIALIZATION_FAILURE,
+        };
+
+        let server_priv_slice = unsafe { std::slice::from_raw_parts(server_private_key_32, 32) };
+        let server_priv = match PrivateKey::deserialize(server_priv_slice) {
+            Ok(k) => k,
+            Err(_) => return STATUS_INVALID_ARGUMENT,
+        };
+
+        let mut csprng = rng();
+        let sender_cert = match libsignal_protocol::SenderCertificate::new(
+            sender_uuid,
+            None,
+            sender_ik,
+            device_id,
+            libsignal_protocol::Timestamp::from_epoch_millis(expires_at_unix_ms),
+            server_cert,
+            &server_priv,
+            &mut csprng,
+        ) {
+            Ok(c) => c,
+            Err(_) => return STATUS_INVALID_ARGUMENT,
+        };
+
+        let serialized = match sender_cert.serialized() {
+            Ok(s) => s.to_vec(),
+            Err(_) => return STATUS_DESERIALIZATION_FAILURE,
+        };
+        write_owned_bytes_out(serialized, out_bytes, out_len)
+    }));
+
+    match result {
+        Ok(code) => code,
+        Err(_) => {
+            unsafe {
+                *out_bytes = std::ptr::null_mut();
+                *out_len = 0;
+            }
+            STATUS_PANIC
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn signal_sealed_sender_encrypt_v1(
+    sender_private_key_32: *const u8,
+    recipient_identity_key_32: *const u8,
+    sender_cert_bytes: *const u8,
+    sender_cert_len: usize,
+    message_type: u8,
+    content_hint: u32,
+    inner_ciphertext: *const u8,
+    inner_ciphertext_len: usize,
+    group_id: *const u8,
+    group_id_len: usize,
+    out_bytes: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    if !out_bytes.is_null() {
+        unsafe { *out_bytes = std::ptr::null_mut(); }
+    }
+    if !out_len.is_null() {
+        unsafe { *out_len = 0; }
+    }
+
+    if sender_private_key_32.is_null()
+        || recipient_identity_key_32.is_null()
+        || sender_cert_bytes.is_null()
+        || sender_cert_len == 0
+        || (inner_ciphertext_len > 0 && inner_ciphertext.is_null())
+        || (group_id_len > 0 && group_id.is_null())
+        || out_bytes.is_null()
+        || out_len.is_null()
+    {
+        return STATUS_INVALID_ARGUMENT;
+    }
+
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let sender_priv_slice = unsafe { std::slice::from_raw_parts(sender_private_key_32, 32) };
+        let sender_priv = match PrivateKey::deserialize(sender_priv_slice) {
+            Ok(k) => k,
+            Err(_) => return STATUS_INVALID_ARGUMENT,
+        };
+        let sender_pub = match sender_priv.public_key() {
+            Ok(k) => k,
+            Err(_) => return STATUS_INVALID_ARGUMENT,
+        };
+        let identity_pair = libsignal_protocol::IdentityKeyPair::new(
+            libsignal_protocol::IdentityKey::new(sender_pub),
+            sender_priv,
+        );
+
+        let recip_ik_slice = unsafe { std::slice::from_raw_parts(recipient_identity_key_32, 32) };
+        let recip_ik = match PublicKey::from_djb_public_key_bytes(recip_ik_slice) {
+            Ok(k) => libsignal_protocol::IdentityKey::new(k),
+            Err(_) => return STATUS_INVALID_ARGUMENT,
+        };
+
+        let sender_cert_slice =
+            unsafe { std::slice::from_raw_parts(sender_cert_bytes, sender_cert_len) };
+        let sender_cert = match libsignal_protocol::SenderCertificate::deserialize(sender_cert_slice)
+        {
+            Ok(c) => c,
+            Err(_) => return STATUS_DESERIALIZATION_FAILURE,
+        };
+
+        let msg_type = match libsignal_protocol::CiphertextMessageType::try_from(message_type) {
+            Ok(t) => t,
+            Err(_) => return STATUS_INVALID_ARGUMENT,
+        };
+        let hint = libsignal_protocol::ContentHint::from(content_hint);
+
+        let ct_vec = if inner_ciphertext_len == 0 {
+            Vec::new()
+        } else {
+            unsafe { std::slice::from_raw_parts(inner_ciphertext, inner_ciphertext_len) }.to_vec()
+        };
+        let opt_group_id = if group_id_len == 0 {
+            None
+        } else {
+            Some(unsafe { std::slice::from_raw_parts(group_id, group_id_len) }.to_vec())
+        };
+
+        let usmc = match libsignal_protocol::UnidentifiedSenderMessageContent::new(
+            msg_type,
+            sender_cert,
+            ct_vec,
+            hint,
+            opt_group_id,
+        ) {
+            Ok(u) => u,
+            Err(_) => return STATUS_INVALID_ARGUMENT,
+        };
+
+        let dest_addr = ProtocolAddress::new(
+            "recipient".to_owned(),
+            libsignal_protocol::DeviceId::new(1).expect("valid device id"),
+        );
+        let mut remote_identities = std::collections::HashMap::new();
+        remote_identities.insert("recipient".to_owned(), recip_ik);
+        let store = SealedSenderIdentityStore {
+            identity_pair,
+            remote_identities,
+        };
+
+        let mut csprng = rng();
+        let sealed = match futures::executor::block_on(
+            libsignal_protocol::sealed_sender_encrypt_from_usmc(
+                &dest_addr,
+                &usmc,
+                &store,
+                &mut csprng,
+            ),
+        ) {
+            Ok(b) => b,
+            Err(_) => return STATUS_VERIFICATION_FAILURE,
+        };
+
+        write_owned_bytes_out(sealed, out_bytes, out_len)
+    }));
+
+    match result {
+        Ok(code) => code,
+        Err(_) => {
+            unsafe {
+                *out_bytes = std::ptr::null_mut();
+                *out_len = 0;
+            }
+            STATUS_PANIC
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn signal_sealed_sender_multi_recipient_encrypt(
+    sender_private_key_32: *const u8,
+    recipient_acis_concat16: *const u8,
+    recipient_device_ids: *const u8,
+    recipient_registration_ids: *const u16,
+    recipient_identity_keys_concat32: *const u8,
+    recipient_count: usize,
+    excluded_acis_concat16: *const u8,
+    excluded_count: usize,
+    sender_cert_bytes: *const u8,
+    sender_cert_len: usize,
+    message_type: u8,
+    content_hint: u32,
+    inner_ciphertext: *const u8,
+    inner_ciphertext_len: usize,
+    group_id: *const u8,
+    group_id_len: usize,
+    out_bytes: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    if !out_bytes.is_null() {
+        unsafe { *out_bytes = std::ptr::null_mut(); }
+    }
+    if !out_len.is_null() {
+        unsafe { *out_len = 0; }
+    }
+
+    if sender_private_key_32.is_null()
+        || (recipient_count > 0
+            && (recipient_acis_concat16.is_null()
+                || recipient_device_ids.is_null()
+                || recipient_registration_ids.is_null()
+                || recipient_identity_keys_concat32.is_null()))
+        || (recipient_count == 0 && excluded_count == 0)
+        || (excluded_count > 0 && excluded_acis_concat16.is_null())
+        || sender_cert_bytes.is_null()
+        || sender_cert_len == 0
+        || (inner_ciphertext_len > 0 && inner_ciphertext.is_null())
+        || (group_id_len > 0 && group_id.is_null())
+        || out_bytes.is_null()
+        || out_len.is_null()
+    {
+        return STATUS_INVALID_ARGUMENT;
+    }
+
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let sender_priv_slice = unsafe { std::slice::from_raw_parts(sender_private_key_32, 32) };
+        let sender_priv = match PrivateKey::deserialize(sender_priv_slice) {
+            Ok(k) => k,
+            Err(_) => return STATUS_INVALID_ARGUMENT,
+        };
+        let sender_pub = match sender_priv.public_key() {
+            Ok(k) => k,
+            Err(_) => return STATUS_INVALID_ARGUMENT,
+        };
+        let identity_pair = libsignal_protocol::IdentityKeyPair::new(
+            libsignal_protocol::IdentityKey::new(sender_pub),
+            sender_priv,
+        );
+
+        let sender_cert_slice =
+            unsafe { std::slice::from_raw_parts(sender_cert_bytes, sender_cert_len) };
+        let sender_cert = match libsignal_protocol::SenderCertificate::deserialize(sender_cert_slice)
+        {
+            Ok(c) => c,
+            Err(_) => return STATUS_DESERIALIZATION_FAILURE,
+        };
+
+        let msg_type = match libsignal_protocol::CiphertextMessageType::try_from(message_type) {
+            Ok(t) => t,
+            Err(_) => return STATUS_INVALID_ARGUMENT,
+        };
+        let hint = libsignal_protocol::ContentHint::from(content_hint);
+
+        let ct_vec = if inner_ciphertext_len == 0 {
+            Vec::new()
+        } else {
+            unsafe { std::slice::from_raw_parts(inner_ciphertext, inner_ciphertext_len) }.to_vec()
+        };
+        let opt_group_id = if group_id_len == 0 {
+            None
+        } else {
+            Some(unsafe { std::slice::from_raw_parts(group_id, group_id_len) }.to_vec())
+        };
+
+        let usmc = match libsignal_protocol::UnidentifiedSenderMessageContent::new(
+            msg_type,
+            sender_cert,
+            ct_vec,
+            hint,
+            opt_group_id,
+        ) {
+            Ok(u) => u,
+            Err(_) => return STATUS_INVALID_ARGUMENT,
+        };
+
+        let mut addresses = Vec::with_capacity(recipient_count);
+        let mut sessions = Vec::with_capacity(recipient_count);
+        let mut remote_identities = std::collections::HashMap::with_capacity(recipient_count);
+
+        if recipient_count > 0 {
+            let aci_total = match recipient_count.checked_mul(UUID_LEN) {
+                Some(v) => v,
+                None => return STATUS_INVALID_ARGUMENT,
+            };
+            let ik_total = match recipient_count.checked_mul(32) {
+                Some(v) => v,
+                None => return STATUS_INVALID_ARGUMENT,
+            };
+
+            let acis = unsafe { std::slice::from_raw_parts(recipient_acis_concat16, aci_total) };
+            let dev_ids = unsafe { std::slice::from_raw_parts(recipient_device_ids, recipient_count) };
+            let reg_ids =
+                unsafe { std::slice::from_raw_parts(recipient_registration_ids, recipient_count) };
+            let iks =
+                unsafe { std::slice::from_raw_parts(recipient_identity_keys_concat32, ik_total) };
+
+            for i in 0..recipient_count {
+                let mut aci_arr = [0u8; UUID_LEN];
+                aci_arr.copy_from_slice(&acis[i * UUID_LEN..(i + 1) * UUID_LEN]);
+                let name = ServiceId::Aci(Aci::from_uuid_bytes(aci_arr)).service_id_string();
+
+                let dev_id = match libsignal_protocol::DeviceId::new(dev_ids[i]) {
+                    Ok(d) => d,
+                    Err(_) => return STATUS_INVALID_ARGUMENT,
+                };
+                let ik = match PublicKey::from_djb_public_key_bytes(&iks[i * 32..(i + 1) * 32]) {
+                    Ok(k) => libsignal_protocol::IdentityKey::new(k),
+                    Err(_) => return STATUS_INVALID_ARGUMENT,
+                };
+                let session =
+                    match build_session_record_with_remote_registration_id(u32::from(reg_ids[i])) {
+                        Ok(s) => s,
+                        Err(_) => return STATUS_INVALID_ARGUMENT,
+                    };
+
+                remote_identities.insert(name.clone(), ik);
+                addresses.push(ProtocolAddress::new(name, dev_id));
+                sessions.push(session);
+            }
+        }
+
+        let mut excluded = Vec::with_capacity(excluded_count);
+        if excluded_count > 0 {
+            let excl_total = match excluded_count.checked_mul(UUID_LEN) {
+                Some(v) => v,
+                None => return STATUS_INVALID_ARGUMENT,
+            };
+            let excl_acis =
+                unsafe { std::slice::from_raw_parts(excluded_acis_concat16, excl_total) };
+            for chunk in excl_acis.chunks_exact(UUID_LEN) {
+                let mut arr = [0u8; UUID_LEN];
+                arr.copy_from_slice(chunk);
+                excluded.push(ServiceId::Aci(Aci::from_uuid_bytes(arr)));
+            }
+        }
+
+        let addr_refs: Vec<&ProtocolAddress> = addresses.iter().collect();
+        let sess_refs: Vec<&libsignal_protocol::SessionRecord> = sessions.iter().collect();
+        let store = SealedSenderIdentityStore {
+            identity_pair,
+            remote_identities,
+        };
+
+        let mut csprng = rng();
+        let mrm = match futures::executor::block_on(
+            libsignal_protocol::sealed_sender_multi_recipient_encrypt(
+                &addr_refs,
+                &sess_refs,
+                excluded,
+                &usmc,
+                &store,
+                &mut csprng,
+            ),
+        ) {
+            Ok(b) => b,
+            Err(_) => return STATUS_INVALID_ARGUMENT,
+        };
+
+        write_owned_bytes_out(mrm, out_bytes, out_len)
+    }));
+
+    match result {
+        Ok(code) => code,
+        Err(_) => {
+            unsafe {
+                *out_bytes = std::ptr::null_mut();
+                *out_len = 0;
+            }
+            STATUS_PANIC
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn signal_sealed_sender_parse_and_slice_mrm(
+    mrm_bytes: *const u8,
+    mrm_len: usize,
+    out_bytes: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    if !out_bytes.is_null() {
+        unsafe { *out_bytes = std::ptr::null_mut(); }
+    }
+    if !out_len.is_null() {
+        unsafe { *out_len = 0; }
+    }
+
+    if mrm_bytes.is_null() || mrm_len == 0 || out_bytes.is_null() || out_len.is_null() {
+        return STATUS_INVALID_ARGUMENT;
+    }
+
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let slice = unsafe { std::slice::from_raw_parts(mrm_bytes, mrm_len) };
+        let parsed = match libsignal_protocol::SealedSenderV2SentMessage::parse(slice) {
+            Ok(p) => p,
+            Err(_) => return STATUS_DESERIALIZATION_FAILURE,
+        };
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&(parsed.recipients.len() as u32).to_be_bytes());
+
+        for (service_id, recipient) in &parsed.recipients {
+            let aci_bytes = service_id.raw_uuid().into_bytes();
+            buf.extend_from_slice(&aci_bytes);
+            buf.extend_from_slice(&(recipient.devices.len() as u32).to_be_bytes());
+            for (dev_id, reg_id) in &recipient.devices {
+                buf.push(u8::from(*dev_id));
+                buf.extend_from_slice(&reg_id.to_be_bytes());
+            }
+
+            if recipient.devices.is_empty() {
+                buf.extend_from_slice(&0u32.to_be_bytes());
+            } else {
+                let parts = parsed.received_message_parts_for_recipient(recipient);
+                let total_len: usize = parts.as_ref().iter().map(|p| p.len()).sum();
+                buf.extend_from_slice(&(total_len as u32).to_be_bytes());
+                for part in parts.as_ref() {
+                    buf.extend_from_slice(part);
+                }
+            }
+        }
+
+        write_owned_bytes_out(buf, out_bytes, out_len)
+    }));
+
+    match result {
+        Ok(code) => code,
+        Err(_) => {
+            unsafe {
+                *out_bytes = std::ptr::null_mut();
+                *out_len = 0;
+            }
+            STATUS_PANIC
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn signal_sealed_sender_decrypt(
+    recipient_private_key_32: *const u8,
+    trust_root_public_key_32: *const u8,
+    validation_time_unix_ms: u64,
+    sealed_bytes: *const u8,
+    sealed_len: usize,
+    out_bytes: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    if !out_bytes.is_null() {
+        unsafe { *out_bytes = std::ptr::null_mut(); }
+    }
+    if !out_len.is_null() {
+        unsafe { *out_len = 0; }
+    }
+
+    if recipient_private_key_32.is_null()
+        || trust_root_public_key_32.is_null()
+        || sealed_bytes.is_null()
+        || sealed_len == 0
+        || out_bytes.is_null()
+        || out_len.is_null()
+    {
+        return STATUS_INVALID_ARGUMENT;
+    }
+
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let recip_priv_slice = unsafe { std::slice::from_raw_parts(recipient_private_key_32, 32) };
+        let recip_priv = match PrivateKey::deserialize(recip_priv_slice) {
+            Ok(k) => k,
+            Err(_) => return STATUS_INVALID_ARGUMENT,
+        };
+        let recip_pub = match recip_priv.public_key() {
+            Ok(k) => k,
+            Err(_) => return STATUS_INVALID_ARGUMENT,
+        };
+        let identity_pair = libsignal_protocol::IdentityKeyPair::new(
+            libsignal_protocol::IdentityKey::new(recip_pub),
+            recip_priv,
+        );
+
+        let trust_root_slice = unsafe { std::slice::from_raw_parts(trust_root_public_key_32, 32) };
+        let trust_root = match PublicKey::from_djb_public_key_bytes(trust_root_slice) {
+            Ok(k) => k,
+            Err(_) => return STATUS_INVALID_ARGUMENT,
+        };
+
+        let store = SealedSenderIdentityStore {
+            identity_pair,
+            remote_identities: std::collections::HashMap::new(),
+        };
+
+        let sealed_slice = unsafe { std::slice::from_raw_parts(sealed_bytes, sealed_len) };
+        let usmc = match futures::executor::block_on(
+            libsignal_protocol::sealed_sender_decrypt_to_usmc(sealed_slice, &store),
+        ) {
+            Ok(u) => u,
+            Err(_) => return STATUS_VERIFICATION_FAILURE,
+        };
+
+        let sender = match usmc.sender() {
+            Ok(s) => s,
+            Err(_) => return STATUS_DESERIALIZATION_FAILURE,
+        };
+        let valid = match sender.validate(
+            &trust_root,
+            libsignal_protocol::Timestamp::from_epoch_millis(validation_time_unix_ms),
+        ) {
+            Ok(v) => v,
+            Err(_) => return STATUS_VERIFICATION_FAILURE,
+        };
+        if !valid {
+            return STATUS_VERIFICATION_FAILURE;
+        }
+
+        let sender_uuid_str = match sender.sender_uuid() {
+            Ok(s) => s,
+            Err(_) => return STATUS_DESERIALIZATION_FAILURE,
+        };
+        let sender_aci = match uuid::Uuid::parse_str(sender_uuid_str) {
+            Ok(u) => u.into_bytes(),
+            Err(_) => return STATUS_DESERIALIZATION_FAILURE,
+        };
+        let sender_device_id = match sender.sender_device_id() {
+            Ok(d) => u8::from(d),
+            Err(_) => return STATUS_DESERIALIZATION_FAILURE,
+        };
+        let sender_ik_key = match sender.key() {
+            Ok(k) => k,
+            Err(_) => return STATUS_DESERIALIZATION_FAILURE,
+        };
+        let sender_ik_bytes = sender_ik_key.public_key_bytes();
+        if sender_ik_bytes.len() != 32 {
+            return STATUS_DESERIALIZATION_FAILURE;
+        }
+        let expires_ms = match sender.expiration() {
+            Ok(t) => t.epoch_millis(),
+            Err(_) => return STATUS_DESERIALIZATION_FAILURE,
+        };
+        let msg_type = match usmc.msg_type() {
+            Ok(t) => t as u8,
+            Err(_) => return STATUS_DESERIALIZATION_FAILURE,
+        };
+        let content_hint = match usmc.content_hint() {
+            Ok(h) => h.to_u32(),
+            Err(_) => return STATUS_DESERIALIZATION_FAILURE,
+        };
+        let group_id = match usmc.group_id() {
+            Ok(Some(g)) => g,
+            Ok(None) => &[],
+            Err(_) => return STATUS_DESERIALIZATION_FAILURE,
+        };
+        let contents = match usmc.contents() {
+            Ok(c) => c,
+            Err(_) => return STATUS_DESERIALIZATION_FAILURE,
+        };
+
+        let mut buf = Vec::with_capacity(70 + group_id.len() + contents.len());
+        buf.extend_from_slice(&sender_aci);
+        buf.push(sender_device_id);
+        buf.extend_from_slice(sender_ik_bytes);
+        buf.extend_from_slice(&expires_ms.to_be_bytes());
+        buf.push(msg_type);
+        buf.extend_from_slice(&content_hint.to_be_bytes());
+        buf.extend_from_slice(&(group_id.len() as u32).to_be_bytes());
+        buf.extend_from_slice(group_id);
+        buf.extend_from_slice(&(contents.len() as u32).to_be_bytes());
+        buf.extend_from_slice(contents);
+
+        write_owned_bytes_out(buf, out_bytes, out_len)
+    }));
+
+    match result {
+        Ok(code) => code,
+        Err(_) => {
+            unsafe {
+                *out_bytes = std::ptr::null_mut();
+                *out_len = 0;
+            }
+            STATUS_PANIC
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -275,6 +275,15 @@ Primary entrypoint:
     - **`public static void MlKem1024Encapsulate(ReadOnlySpan<byte> publicKey1569, Span<byte> outCiphertext1568, Span<byte> outSharedSecret32)`**
     - **`public static void MlKem1024Decapsulate(ReadOnlySpan<byte> secretKey3169, ReadOnlySpan<byte> ciphertext1568, Span<byte> outSharedSecret32)`**
         - Post-quantum ML-KEM-1024 (Kyber-1024) for PQXDH backed by `libsignal_protocol::kem`.
+    - **Sealed Sender v1 (`0x11`) & v2 Multi-Recipient (`0x23`/`0x22`) backed by `libsignal_protocol::sealed_sender`**:
+        - Constants: `CiphertextTypeWhisper = 2`, `CiphertextTypePreKey = 3`, `CiphertextTypeSenderKey = 7`, `CiphertextTypePlaintext = 8`, `ContentHintDefault = 0`, `ContentHintResendable = 1`, `ContentHintImplicit = 2`.
+        - Records: `SealedSenderRecipientTarget(byte[] RecipientAci16, byte DeviceId, ushort RegistrationId, byte[] RecipientIdentityKey32)`, `SealedSenderMrmRecipient(byte[] RecipientAci16, IReadOnlyList<(byte DeviceId, ushort RegistrationId)> Devices, byte[]? ReceivedMessageBytes)`, `SealedSenderDecryptedMessage(byte[] SenderAci16, byte SenderDeviceId, byte[] SenderIdentityKey32, ulong CertificateExpiresAtUnixMs, byte MessageType, uint ContentHint, byte[]? GroupId, byte[] InnerCiphertext)`.
+        - **`public static byte[] CreateServerCertificate(uint keyId, ReadOnlySpan<byte> serverPublicKey32, ReadOnlySpan<byte> trustRootPrivateKey32)`**
+        - **`public static byte[] CreateSenderCertificate(ReadOnlySpan<byte> senderAci16, byte senderDeviceId, ReadOnlySpan<byte> senderIdentityKey32, ulong expiresAtUnixMs, ReadOnlySpan<byte> serverCertificateBytes, ReadOnlySpan<byte> serverPrivateKey32)`**
+        - **`public static byte[] SealedSenderEncryptV1(ReadOnlySpan<byte> senderPrivateKey32, ReadOnlySpan<byte> recipientIdentityKey32, ReadOnlySpan<byte> senderCertificateBytes, byte messageType, uint contentHint, ReadOnlySpan<byte> innerCiphertext, ReadOnlySpan<byte> optionalGroupId = default)`**
+        - **`public static byte[] SealedSenderMultiRecipientEncrypt(ReadOnlySpan<byte> senderPrivateKey32, IReadOnlyList<SealedSenderRecipientTarget> recipients, ReadOnlySpan<byte> senderCertificateBytes, byte messageType, uint contentHint, ReadOnlySpan<byte> innerCiphertext, ReadOnlySpan<byte> optionalGroupId = default, IReadOnlyList<byte[]>? excludedRecipientAcis16 = null)`**
+        - **`public static IReadOnlyList<SealedSenderMrmRecipient> SealedSenderParseAndSliceMrm(ReadOnlySpan<byte> mrmBytes)`**
+        - **`public static SealedSenderDecryptedMessage SealedSenderDecrypt(ReadOnlySpan<byte> recipientPrivateKey32, ReadOnlySpan<byte> trustRootPublicKey32, ulong validationTimeUnixMs, ReadOnlySpan<byte> sealedBytes)`**
 
 SafeHandle types (opaque native ownership):
 

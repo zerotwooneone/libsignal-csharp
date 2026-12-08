@@ -1168,4 +1168,165 @@ public class InteropTests
         Assert.False(SignalCrypto.VerifyGroupSendFullToken(aliceToOthersToken, [.. aliceAci, .. charlieAci], now, serverSecret));
         Assert.False(SignalCrypto.VerifyGroupSendFullToken(bobToOthersToken, [.. bobAci, .. charlieAci], now, serverSecret));
     }
+
+    [Fact]
+    public void SealedSenderV1_EncryptAndDecrypt_RoundTripAndRejectsExpiredOrWrongTrustRoot()
+    {
+        byte[] trustRootPriv = new byte[32];
+        byte[] trustRootPub = new byte[32];
+        SignalCrypto.GenerateX25519KeyPair(trustRootPriv, trustRootPub);
+
+        byte[] wrongRootPriv = new byte[32];
+        byte[] wrongRootPub = new byte[32];
+        SignalCrypto.GenerateX25519KeyPair(wrongRootPriv, wrongRootPub);
+
+        byte[] serverPriv = new byte[32];
+        byte[] serverPub = new byte[32];
+        SignalCrypto.GenerateX25519KeyPair(serverPriv, serverPub);
+
+        byte[] alicePriv = new byte[32];
+        byte[] alicePub = new byte[32];
+        SignalCrypto.GenerateX25519KeyPair(alicePriv, alicePub);
+
+        byte[] bobPriv = new byte[32];
+        byte[] bobPub = new byte[32];
+        SignalCrypto.GenerateX25519KeyPair(bobPriv, bobPub);
+
+        byte[] aliceAci = Guid.NewGuid().ToByteArray();
+        ulong nowMs = (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        ulong expiresMs = nowMs + 86_400_000;
+
+        byte[] serverCert = SignalCrypto.CreateServerCertificate(1, serverPub, trustRootPriv);
+        byte[] senderCert = SignalCrypto.CreateSenderCertificate(aliceAci, 2, alicePub, expiresMs, serverCert, serverPriv);
+
+        byte[] innerCt = System.Text.Encoding.UTF8.GetBytes("inner-double-ratchet-ciphertext");
+        byte[] sealedV1 = SignalCrypto.SealedSenderEncryptV1(
+            alicePriv,
+            bobPub,
+            senderCert,
+            SignalCrypto.CiphertextTypeWhisper,
+            SignalCrypto.ContentHintResendable,
+            innerCt);
+
+        Assert.Equal(0x11, sealedV1[0]);
+
+        var decrypted = SignalCrypto.SealedSenderDecrypt(bobPriv, trustRootPub, nowMs, sealedV1);
+        Assert.Equal(aliceAci, decrypted.SenderAci16);
+        Assert.Equal((byte)2, decrypted.SenderDeviceId);
+        Assert.Equal(alicePub, decrypted.SenderIdentityKey32);
+        Assert.Equal(expiresMs, decrypted.CertificateExpiresAtUnixMs);
+        Assert.Equal(SignalCrypto.CiphertextTypeWhisper, decrypted.MessageType);
+        Assert.Equal(SignalCrypto.ContentHintResendable, decrypted.ContentHint);
+        Assert.Null(decrypted.GroupId);
+        Assert.Equal(innerCt, decrypted.InnerCiphertext);
+
+        // Expired certificate rejected
+        Assert.Throws<System.Security.Cryptography.CryptographicException>(() =>
+            SignalCrypto.SealedSenderDecrypt(bobPriv, trustRootPub, expiresMs + 1, sealedV1));
+
+        // Wrong trust root rejected
+        Assert.Throws<System.Security.Cryptography.CryptographicException>(() =>
+            SignalCrypto.SealedSenderDecrypt(bobPriv, wrongRootPub, nowMs, sealedV1));
+
+        // Wrong recipient private key rejected
+        Assert.Throws<System.Security.Cryptography.CryptographicException>(() =>
+            SignalCrypto.SealedSenderDecrypt(alicePriv, trustRootPub, nowMs, sealedV1));
+    }
+
+    [Fact]
+    public void SealedSenderV2Mrm_EncryptParseSliceAndDecrypt_MultiRecipientAndMultiDevice()
+    {
+        byte[] trustRootPriv = new byte[32];
+        byte[] trustRootPub = new byte[32];
+        SignalCrypto.GenerateX25519KeyPair(trustRootPriv, trustRootPub);
+
+        byte[] serverPriv = new byte[32];
+        byte[] serverPub = new byte[32];
+        SignalCrypto.GenerateX25519KeyPair(serverPriv, serverPub);
+
+        byte[] alicePriv = new byte[32];
+        byte[] alicePub = new byte[32];
+        SignalCrypto.GenerateX25519KeyPair(alicePriv, alicePub);
+
+        byte[] bobPriv = new byte[32];
+        byte[] bobPub = new byte[32];
+        SignalCrypto.GenerateX25519KeyPair(bobPriv, bobPub);
+
+        byte[] charliePriv = new byte[32];
+        byte[] charliePub = new byte[32];
+        SignalCrypto.GenerateX25519KeyPair(charliePriv, charliePub);
+
+        byte[] aliceAci = Guid.NewGuid().ToByteArray();
+        byte[] bobAci = Guid.NewGuid().ToByteArray();
+        byte[] charlieAci = Guid.NewGuid().ToByteArray();
+        byte[] excludedAci = Guid.NewGuid().ToByteArray();
+        byte[] groupId = new byte[32];
+        System.Security.Cryptography.RandomNumberGenerator.Fill(groupId);
+
+        ulong nowMs = (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        ulong expiresMs = nowMs + 86_400_000;
+
+        byte[] serverCert = SignalCrypto.CreateServerCertificate(7, serverPub, trustRootPriv);
+        byte[] senderCert = SignalCrypto.CreateSenderCertificate(aliceAci, 1, alicePub, expiresMs, serverCert, serverPriv);
+
+        var targets = new List<SignalCrypto.SealedSenderRecipientTarget>
+        {
+            new(bobAci, 1, 1001, bobPub),
+            new(bobAci, 2, 1002, bobPub),
+            new(charlieAci, 1, 2001, charliePub),
+        };
+
+        byte[] sharedSenderKeyCt = System.Text.Encoding.UTF8.GetBytes("shared-sender-key-ciphertext");
+        byte[] mrm = SignalCrypto.SealedSenderMultiRecipientEncrypt(
+            alicePriv,
+            targets,
+            senderCert,
+            SignalCrypto.CiphertextTypeSenderKey,
+            SignalCrypto.ContentHintImplicit,
+            sharedSenderKeyCt,
+            groupId,
+            [excludedAci]);
+
+        Assert.Equal(0x23, mrm[0]);
+
+        var sliced = SignalCrypto.SealedSenderParseAndSliceMrm(mrm);
+        Assert.Equal(3, sliced.Count);
+
+        // Bob has 2 devices and a valid v2 ReceivedMessage (0x22)
+        Assert.Equal(bobAci, sliced[0].RecipientAci16);
+        Assert.Equal(2, sliced[0].Devices.Count);
+        Assert.Equal(((byte)1, (ushort)1001), sliced[0].Devices[0]);
+        Assert.Equal(((byte)2, (ushort)1002), sliced[0].Devices[1]);
+        Assert.NotNull(sliced[0].ReceivedMessageBytes);
+        Assert.Equal(0x22, sliced[0].ReceivedMessageBytes![0]);
+
+        // Charlie has 1 device
+        Assert.Equal(charlieAci, sliced[1].RecipientAci16);
+        Assert.Single(sliced[1].Devices);
+        Assert.Equal(((byte)1, (ushort)2001), sliced[1].Devices[0]);
+        Assert.NotNull(sliced[1].ReceivedMessageBytes);
+
+        // Excluded recipient has 0 devices and null payload
+        Assert.Equal(excludedAci, sliced[2].RecipientAci16);
+        Assert.Empty(sliced[2].Devices);
+        Assert.Null(sliced[2].ReceivedMessageBytes);
+
+        // Both Bob and Charlie decrypt their respective slices
+        var bobDec = SignalCrypto.SealedSenderDecrypt(bobPriv, trustRootPub, nowMs, sliced[0].ReceivedMessageBytes!);
+        Assert.Equal(aliceAci, bobDec.SenderAci16);
+        Assert.Equal((byte)1, bobDec.SenderDeviceId);
+        Assert.Equal(alicePub, bobDec.SenderIdentityKey32);
+        Assert.Equal(SignalCrypto.CiphertextTypeSenderKey, bobDec.MessageType);
+        Assert.Equal(SignalCrypto.ContentHintImplicit, bobDec.ContentHint);
+        Assert.Equal(groupId, bobDec.GroupId);
+        Assert.Equal(sharedSenderKeyCt, bobDec.InnerCiphertext);
+
+        var charlieDec = SignalCrypto.SealedSenderDecrypt(charliePriv, trustRootPub, nowMs, sliced[1].ReceivedMessageBytes!);
+        Assert.Equal(aliceAci, charlieDec.SenderAci16);
+        Assert.Equal(sharedSenderKeyCt, charlieDec.InnerCiphertext);
+
+        // Bob cannot decrypt Charlie's slice
+        Assert.Throws<System.Security.Cryptography.CryptographicException>(() =>
+            SignalCrypto.SealedSenderDecrypt(bobPriv, trustRootPub, nowMs, sliced[1].ReceivedMessageBytes!));
+    }
 }

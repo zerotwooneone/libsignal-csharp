@@ -26,6 +26,15 @@ public static partial class SignalCrypto
     public const int Ed25519PublicKeyLength = 32;
     public const int Ed25519SignatureLength = 64;
 
+    public const byte CiphertextTypeWhisper = 2;
+    public const byte CiphertextTypePreKey = 3;
+    public const byte CiphertextTypeSenderKey = 7;
+    public const byte CiphertextTypePlaintext = 8;
+
+    public const uint ContentHintDefault = 0;
+    public const uint ContentHintResendable = 1;
+    public const uint ContentHintImplicit = 2;
+
     internal static partial class Native
     {
         [LibraryImport(DllName, EntryPoint = "signal_shim_test_connection")]
@@ -618,6 +627,85 @@ public static partial class SignalCrypto
             byte* messageBytes,
             nuint messageLen,
             byte* signatureBytes);
+
+        [LibraryImport(DllName, EntryPoint = "signal_sealed_sender_create_server_certificate")]
+        [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+        internal static unsafe partial int signal_sealed_sender_create_server_certificate(
+            uint keyId,
+            byte* serverPublicKey32,
+            byte* trustRootPrivateKey32,
+            out byte* outBytes,
+            out nuint outLen);
+
+        [LibraryImport(DllName, EntryPoint = "signal_sealed_sender_create_sender_certificate")]
+        [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+        internal static unsafe partial int signal_sealed_sender_create_sender_certificate(
+            byte* senderAci16,
+            uint senderDeviceId,
+            byte* senderIdentityKey32,
+            ulong expiresAtUnixMs,
+            byte* serverCertBytes,
+            nuint serverCertLen,
+            byte* serverPrivateKey32,
+            out byte* outBytes,
+            out nuint outLen);
+
+        [LibraryImport(DllName, EntryPoint = "signal_sealed_sender_encrypt_v1")]
+        [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+        internal static unsafe partial int signal_sealed_sender_encrypt_v1(
+            byte* senderPrivateKey32,
+            byte* recipientIdentityKey32,
+            byte* senderCertBytes,
+            nuint senderCertLen,
+            byte messageType,
+            uint contentHint,
+            byte* innerCiphertext,
+            nuint innerCiphertextLen,
+            byte* groupId,
+            nuint groupIdLen,
+            out byte* outBytes,
+            out nuint outLen);
+
+        [LibraryImport(DllName, EntryPoint = "signal_sealed_sender_multi_recipient_encrypt")]
+        [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+        internal static unsafe partial int signal_sealed_sender_multi_recipient_encrypt(
+            byte* senderPrivateKey32,
+            byte* recipientAcisConcat16,
+            byte* recipientDeviceIds,
+            ushort* recipientRegistrationIds,
+            byte* recipientIdentityKeysConcat32,
+            nuint recipientCount,
+            byte* excludedAcisConcat16,
+            nuint excludedCount,
+            byte* senderCertBytes,
+            nuint senderCertLen,
+            byte messageType,
+            uint contentHint,
+            byte* innerCiphertext,
+            nuint innerCiphertextLen,
+            byte* groupId,
+            nuint groupIdLen,
+            out byte* outBytes,
+            out nuint outLen);
+
+        [LibraryImport(DllName, EntryPoint = "signal_sealed_sender_parse_and_slice_mrm")]
+        [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+        internal static unsafe partial int signal_sealed_sender_parse_and_slice_mrm(
+            byte* mrmBytes,
+            nuint mrmLen,
+            out byte* outBytes,
+            out nuint outLen);
+
+        [LibraryImport(DllName, EntryPoint = "signal_sealed_sender_decrypt")]
+        [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+        internal static unsafe partial int signal_sealed_sender_decrypt(
+            byte* recipientPrivateKey32,
+            byte* trustRootPublicKey32,
+            ulong validationTimeUnixMs,
+            byte* sealedBytes,
+            nuint sealedLen,
+            out byte* outBytes,
+            out nuint outLen);
     }
 
     public static int TestConnection()
@@ -2742,6 +2830,405 @@ public static partial class SignalCrypto
         finally
         {
             if (addedRef) serverSecretParams.DangerousRelease();
+        }
+    }
+
+    public sealed record SealedSenderRecipientTarget(
+        byte[] RecipientAci16,
+        byte DeviceId,
+        ushort RegistrationId,
+        byte[] RecipientIdentityKey32);
+
+    public sealed record SealedSenderMrmRecipient(
+        byte[] RecipientAci16,
+        IReadOnlyList<(byte DeviceId, ushort RegistrationId)> Devices,
+        byte[]? ReceivedMessageBytes);
+
+    public sealed record SealedSenderDecryptedMessage(
+        byte[] SenderAci16,
+        byte SenderDeviceId,
+        byte[] SenderIdentityKey32,
+        ulong CertificateExpiresAtUnixMs,
+        byte MessageType,
+        uint ContentHint,
+        byte[]? GroupId,
+        byte[] InnerCiphertext);
+
+    public static byte[] CreateServerCertificate(
+        uint keyId,
+        ReadOnlySpan<byte> serverPublicKey32,
+        ReadOnlySpan<byte> trustRootPrivateKey32)
+    {
+        if (serverPublicKey32.Length != 32)
+            throw new ArgumentException("Server public key must be 32 bytes.", nameof(serverPublicKey32));
+        if (trustRootPrivateKey32.Length != 32)
+            throw new ArgumentException("Trust root private key must be 32 bytes.", nameof(trustRootPrivateKey32));
+
+        unsafe
+        {
+            fixed (byte* pPub = serverPublicKey32)
+            fixed (byte* pPriv = trustRootPrivateKey32)
+            {
+                int status = Native.signal_sealed_sender_create_server_certificate(
+                    keyId, pPub, pPriv, out byte* outPtr, out nuint outLen);
+                try
+                {
+                    ThrowOnError(status);
+                    byte[] result = new byte[(int)outLen];
+                    new ReadOnlySpan<byte>(outPtr, (int)outLen).CopyTo(result);
+                    return result;
+                }
+                finally
+                {
+                    if (outPtr != null)
+                        Native.signal_zkgroup_free_bytes(outPtr, outLen);
+                }
+            }
+        }
+    }
+
+    public static byte[] CreateSenderCertificate(
+        ReadOnlySpan<byte> senderAci16,
+        byte senderDeviceId,
+        ReadOnlySpan<byte> senderIdentityKey32,
+        ulong expiresAtUnixMs,
+        ReadOnlySpan<byte> serverCertificateBytes,
+        ReadOnlySpan<byte> serverPrivateKey32)
+    {
+        if (senderAci16.Length != UuidLength)
+            throw new ArgumentException($"Sender ACI must be {UuidLength} bytes.", nameof(senderAci16));
+        if (senderDeviceId is < 1 or > 127)
+            throw new ArgumentOutOfRangeException(nameof(senderDeviceId), "Device ID must be between 1 and 127.");
+        if (senderIdentityKey32.Length != 32)
+            throw new ArgumentException("Sender identity key must be 32 bytes.", nameof(senderIdentityKey32));
+        if (serverCertificateBytes.IsEmpty)
+            throw new ArgumentException("Server certificate bytes cannot be empty.", nameof(serverCertificateBytes));
+        if (serverPrivateKey32.Length != 32)
+            throw new ArgumentException("Server private key must be 32 bytes.", nameof(serverPrivateKey32));
+
+        unsafe
+        {
+            fixed (byte* pAci = senderAci16)
+            fixed (byte* pIk = senderIdentityKey32)
+            fixed (byte* pServerCert = serverCertificateBytes)
+            fixed (byte* pServerPriv = serverPrivateKey32)
+            {
+                int status = Native.signal_sealed_sender_create_sender_certificate(
+                    pAci,
+                    senderDeviceId,
+                    pIk,
+                    expiresAtUnixMs,
+                    pServerCert,
+                    (nuint)serverCertificateBytes.Length,
+                    pServerPriv,
+                    out byte* outPtr,
+                    out nuint outLen);
+                try
+                {
+                    ThrowOnError(status);
+                    byte[] result = new byte[(int)outLen];
+                    new ReadOnlySpan<byte>(outPtr, (int)outLen).CopyTo(result);
+                    return result;
+                }
+                finally
+                {
+                    if (outPtr != null)
+                        Native.signal_zkgroup_free_bytes(outPtr, outLen);
+                }
+            }
+        }
+    }
+
+    public static byte[] SealedSenderEncryptV1(
+        ReadOnlySpan<byte> senderPrivateKey32,
+        ReadOnlySpan<byte> recipientIdentityKey32,
+        ReadOnlySpan<byte> senderCertificateBytes,
+        byte messageType,
+        uint contentHint,
+        ReadOnlySpan<byte> innerCiphertext,
+        ReadOnlySpan<byte> optionalGroupId = default)
+    {
+        if (senderPrivateKey32.Length != 32)
+            throw new ArgumentException("Sender private key must be 32 bytes.", nameof(senderPrivateKey32));
+        if (recipientIdentityKey32.Length != 32)
+            throw new ArgumentException("Recipient identity key must be 32 bytes.", nameof(recipientIdentityKey32));
+        if (senderCertificateBytes.IsEmpty)
+            throw new ArgumentException("Sender certificate bytes cannot be empty.", nameof(senderCertificateBytes));
+
+        unsafe
+        {
+            fixed (byte* pSenderPriv = senderPrivateKey32)
+            fixed (byte* pRecipIk = recipientIdentityKey32)
+            fixed (byte* pCert = senderCertificateBytes)
+            fixed (byte* pCt = innerCiphertext)
+            fixed (byte* pGid = optionalGroupId)
+            {
+                int status = Native.signal_sealed_sender_encrypt_v1(
+                    pSenderPriv,
+                    pRecipIk,
+                    pCert,
+                    (nuint)senderCertificateBytes.Length,
+                    messageType,
+                    contentHint,
+                    innerCiphertext.IsEmpty ? null : pCt,
+                    (nuint)innerCiphertext.Length,
+                    optionalGroupId.IsEmpty ? null : pGid,
+                    (nuint)optionalGroupId.Length,
+                    out byte* outPtr,
+                    out nuint outLen);
+                try
+                {
+                    ThrowOnError(status);
+                    byte[] result = new byte[(int)outLen];
+                    new ReadOnlySpan<byte>(outPtr, (int)outLen).CopyTo(result);
+                    return result;
+                }
+                finally
+                {
+                    if (outPtr != null)
+                        Native.signal_zkgroup_free_bytes(outPtr, outLen);
+                }
+            }
+        }
+    }
+
+    public static byte[] SealedSenderMultiRecipientEncrypt(
+        ReadOnlySpan<byte> senderPrivateKey32,
+        IReadOnlyList<SealedSenderRecipientTarget> recipients,
+        ReadOnlySpan<byte> senderCertificateBytes,
+        byte messageType,
+        uint contentHint,
+        ReadOnlySpan<byte> innerCiphertext,
+        ReadOnlySpan<byte> optionalGroupId = default,
+        IReadOnlyList<byte[]>? excludedRecipientAcis16 = null)
+    {
+        ArgumentNullException.ThrowIfNull(recipients);
+        if (senderPrivateKey32.Length != 32)
+            throw new ArgumentException("Sender private key must be 32 bytes.", nameof(senderPrivateKey32));
+        if (senderCertificateBytes.IsEmpty)
+            throw new ArgumentException("Sender certificate bytes cannot be empty.", nameof(senderCertificateBytes));
+
+        int count = recipients.Count;
+        int excludedCount = excludedRecipientAcis16?.Count ?? 0;
+        if (count == 0 && excludedCount == 0)
+            throw new ArgumentException("At least one recipient or excluded recipient is required.", nameof(recipients));
+
+        byte[] acis = new byte[count * UuidLength];
+        byte[] devIds = new byte[count];
+        ushort[] regIds = new ushort[count];
+        byte[] iks = new byte[count * 32];
+
+        for (int i = 0; i < count; i++)
+        {
+            var r = recipients[i] ?? throw new ArgumentException("Recipient entry cannot be null.", nameof(recipients));
+            if (r.RecipientAci16 is null || r.RecipientAci16.Length != UuidLength)
+                throw new ArgumentException($"Recipient ACI must be {UuidLength} bytes.", nameof(recipients));
+            if (r.DeviceId is < 1 or > 127)
+                throw new ArgumentOutOfRangeException(nameof(recipients), "DeviceId must be between 1 and 127.");
+            if (r.RegistrationId > 0x3FFF)
+                throw new ArgumentOutOfRangeException(nameof(recipients), "RegistrationId must fit in 14 bits (0..16383).");
+            if (r.RecipientIdentityKey32 is null || r.RecipientIdentityKey32.Length != 32)
+                throw new ArgumentException("Recipient identity key must be 32 bytes.", nameof(recipients));
+
+            r.RecipientAci16.CopyTo(acis, i * UuidLength);
+            devIds[i] = r.DeviceId;
+            regIds[i] = r.RegistrationId;
+            r.RecipientIdentityKey32.CopyTo(iks, i * 32);
+        }
+
+        byte[] excludedAcis = new byte[excludedCount * UuidLength];
+        if (excludedRecipientAcis16 is not null)
+        {
+            for (int i = 0; i < excludedCount; i++)
+            {
+                var ex = excludedRecipientAcis16[i];
+                if (ex is null || ex.Length != UuidLength)
+                    throw new ArgumentException($"Excluded ACI must be {UuidLength} bytes.", nameof(excludedRecipientAcis16));
+                ex.CopyTo(excludedAcis, i * UuidLength);
+            }
+        }
+
+        unsafe
+        {
+            fixed (byte* pSenderPriv = senderPrivateKey32)
+            fixed (byte* pAcis = acis)
+            fixed (byte* pDevs = devIds)
+            fixed (ushort* pRegs = regIds)
+            fixed (byte* pIks = iks)
+            fixed (byte* pExcl = excludedAcis)
+            fixed (byte* pCert = senderCertificateBytes)
+            fixed (byte* pCt = innerCiphertext)
+            fixed (byte* pGid = optionalGroupId)
+            {
+                int status = Native.signal_sealed_sender_multi_recipient_encrypt(
+                    pSenderPriv,
+                    count == 0 ? null : pAcis,
+                    count == 0 ? null : pDevs,
+                    count == 0 ? null : pRegs,
+                    count == 0 ? null : pIks,
+                    (nuint)count,
+                    excludedCount == 0 ? null : pExcl,
+                    (nuint)excludedCount,
+                    pCert,
+                    (nuint)senderCertificateBytes.Length,
+                    messageType,
+                    contentHint,
+                    innerCiphertext.IsEmpty ? null : pCt,
+                    (nuint)innerCiphertext.Length,
+                    optionalGroupId.IsEmpty ? null : pGid,
+                    (nuint)optionalGroupId.Length,
+                    out byte* outPtr,
+                    out nuint outLen);
+                try
+                {
+                    ThrowOnError(status);
+                    byte[] result = new byte[(int)outLen];
+                    new ReadOnlySpan<byte>(outPtr, (int)outLen).CopyTo(result);
+                    return result;
+                }
+                finally
+                {
+                    if (outPtr != null)
+                        Native.signal_zkgroup_free_bytes(outPtr, outLen);
+                }
+            }
+        }
+    }
+
+    public static IReadOnlyList<SealedSenderMrmRecipient> SealedSenderParseAndSliceMrm(
+        ReadOnlySpan<byte> mrmBytes)
+    {
+        if (mrmBytes.IsEmpty)
+            throw new ArgumentException("MRM bytes cannot be empty.", nameof(mrmBytes));
+
+        unsafe
+        {
+            fixed (byte* pMrm = mrmBytes)
+            {
+                int status = Native.signal_sealed_sender_parse_and_slice_mrm(
+                    pMrm, (nuint)mrmBytes.Length, out byte* outPtr, out nuint outLen);
+                try
+                {
+                    ThrowOnError(status);
+                    var span = new ReadOnlySpan<byte>(outPtr, (int)outLen);
+                    int offset = 0;
+                    uint recipientCount = System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(span.Slice(offset, 4));
+                    offset += 4;
+
+                    var results = new List<SealedSenderMrmRecipient>((int)recipientCount);
+                    for (uint i = 0; i < recipientCount; i++)
+                    {
+                        byte[] aci = span.Slice(offset, UuidLength).ToArray();
+                        offset += UuidLength;
+
+                        uint devCount = System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(span.Slice(offset, 4));
+                        offset += 4;
+
+                        var devices = new List<(byte DeviceId, ushort RegistrationId)>((int)devCount);
+                        for (uint d = 0; d < devCount; d++)
+                        {
+                            byte devId = span[offset++];
+                            ushort regId = System.Buffers.Binary.BinaryPrimitives.ReadUInt16BigEndian(span.Slice(offset, 2));
+                            offset += 2;
+                            devices.Add((devId, regId));
+                        }
+
+                        uint msgLen = System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(span.Slice(offset, 4));
+                        offset += 4;
+
+                        byte[]? receivedBytes = msgLen == 0
+                            ? null
+                            : span.Slice(offset, (int)msgLen).ToArray();
+                        offset += (int)msgLen;
+
+                        results.Add(new SealedSenderMrmRecipient(aci, devices, receivedBytes));
+                    }
+
+                    return results;
+                }
+                finally
+                {
+                    if (outPtr != null)
+                        Native.signal_zkgroup_free_bytes(outPtr, outLen);
+                }
+            }
+        }
+    }
+
+    public static SealedSenderDecryptedMessage SealedSenderDecrypt(
+        ReadOnlySpan<byte> recipientPrivateKey32,
+        ReadOnlySpan<byte> trustRootPublicKey32,
+        ulong validationTimeUnixMs,
+        ReadOnlySpan<byte> sealedBytes)
+    {
+        if (recipientPrivateKey32.Length != 32)
+            throw new ArgumentException("Recipient private key must be 32 bytes.", nameof(recipientPrivateKey32));
+        if (trustRootPublicKey32.Length != 32)
+            throw new ArgumentException("Trust root public key must be 32 bytes.", nameof(trustRootPublicKey32));
+        if (sealedBytes.IsEmpty)
+            throw new ArgumentException("Sealed bytes cannot be empty.", nameof(sealedBytes));
+
+        unsafe
+        {
+            fixed (byte* pRecipPriv = recipientPrivateKey32)
+            fixed (byte* pTrustRoot = trustRootPublicKey32)
+            fixed (byte* pSealed = sealedBytes)
+            {
+                int status = Native.signal_sealed_sender_decrypt(
+                    pRecipPriv,
+                    pTrustRoot,
+                    validationTimeUnixMs,
+                    pSealed,
+                    (nuint)sealedBytes.Length,
+                    out byte* outPtr,
+                    out nuint outLen);
+                try
+                {
+                    ThrowOnError(status);
+                    var span = new ReadOnlySpan<byte>(outPtr, (int)outLen);
+                    int offset = 0;
+
+                    byte[] senderAci = span.Slice(offset, UuidLength).ToArray();
+                    offset += UuidLength;
+
+                    byte senderDeviceId = span[offset++];
+
+                    byte[] senderIk = span.Slice(offset, 32).ToArray();
+                    offset += 32;
+
+                    ulong expiresMs = System.Buffers.Binary.BinaryPrimitives.ReadUInt64BigEndian(span.Slice(offset, 8));
+                    offset += 8;
+
+                    byte msgType = span[offset++];
+
+                    uint contentHint = System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(span.Slice(offset, 4));
+                    offset += 4;
+
+                    uint groupIdLen = System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(span.Slice(offset, 4));
+                    offset += 4;
+                    byte[]? groupId = groupIdLen == 0 ? null : span.Slice(offset, (int)groupIdLen).ToArray();
+                    offset += (int)groupIdLen;
+
+                    uint ctLen = System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(span.Slice(offset, 4));
+                    offset += 4;
+                    byte[] innerCt = span.Slice(offset, (int)ctLen).ToArray();
+
+                    return new SealedSenderDecryptedMessage(
+                        senderAci,
+                        senderDeviceId,
+                        senderIk,
+                        expiresMs,
+                        msgType,
+                        contentHint,
+                        groupId,
+                        innerCt);
+                }
+                finally
+                {
+                    if (outPtr != null)
+                        Native.signal_zkgroup_free_bytes(outPtr, outLen);
+                }
+            }
         }
     }
 
